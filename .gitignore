@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+*.log
+*.snapshot.json
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

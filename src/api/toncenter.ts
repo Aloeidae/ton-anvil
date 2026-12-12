@@ -1,0 +1,548 @@
+import { Address, Cell, type TupleItem } from '@ton/core';
+import type {
+  AccountSnapshot,
+  ChainEngine,
+  IndexedMessage,
+  IndexedTransaction,
+} from '../types.js';
+
+function makeBlockIdExt(seqno: number) {
+  return {
+    '@type': 'ton.blockIdExt',
+    workchain: -1,
+    shard: '-9223372036854775808',
+    seqno,
+    root_hash: Buffer.alloc(32, seqno & 0xff).toString('base64'),
+    file_hash: Buffer.alloc(32, (seqno + 1) & 0xff).toString('base64'),
+  };
+}
+
+function mapStateV2(status: AccountSnapshot['status']): 'active' | 'uninitialized' | 'frozen' {
+  if (status === 'active') return 'active';
+  if (status === 'frozen') return 'frozen';
+  return 'uninitialized';
+}
+
+function formatToncenterStack(stack: TupleItem[]): unknown[] {
+  return stack.map((item) => {
+    switch (item.type) {
+      case 'int':
+        return ['num', `0x${item.value.toString(16)}`];
+      case 'nan':
+        return ['nan', 'NaN'];
+      case 'null':
+        return ['null', null];
+      case 'cell':
+        return [
+          'cell',
+          {
+            bytes: item.cell.toBoc().toString('base64'),
+            object: { data: { b64: item.cell.toBoc().toString('base64'), len: item.cell.bits.length }, refs: [] },
+          },
+        ];
+      case 'slice':
+        return [
+          'slice',
+          {
+            bytes: item.cell.toBoc().toString('base64'),
+            object: { data: { b64: item.cell.toBoc().toString('base64'), len: item.cell.bits.length }, refs: [] },
+          },
+        ];
+      case 'builder':
+        return [
+          'builder',
+          {
+            bytes: item.cell.toBoc().toString('base64'),
+            object: { data: { b64: item.cell.toBoc().toString('base64'), len: item.cell.bits.length }, refs: [] },
+          },
+        ];
+      case 'tuple':
+        return ['tuple', { elements: formatToncenterStack(item.items) }];
+      default:
+        return ['null', null];
+    }
+  });
+}
+
+export function parseToncenterStack(raw: unknown): TupleItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: TupleItem[] = [];
+  for (const entry of raw) {
+    if (!Array.isArray(entry) || entry.length < 1) continue;
+    const kind = String(entry[0]);
+    const val = entry[1];
+    if (kind === 'num' || kind === 'int') {
+      items.push({ type: 'int', value: BigInt(String(val)) });
+    } else if (kind === 'tvm.Cell' || kind === 'cell') {
+      const b64 = typeof val === 'string' ? val : String((val as { bytes?: string })?.bytes ?? '');
+      items.push({ type: 'cell', cell: Cell.fromBase64(b64) });
+    } else if (kind === 'tvm.Slice' || kind === 'slice') {
+      const b64 = typeof val === 'string' ? val : String((val as { bytes?: string })?.bytes ?? '');
+      items.push({ type: 'slice', cell: Cell.fromBase64(b64) });
+    } else if (kind === 'tvm.Builder' || kind === 'builder') {
+      const b64 = typeof val === 'string' ? val : String((val as { bytes?: string })?.bytes ?? '');
+      items.push({ type: 'builder', cell: Cell.fromBase64(b64) });
+    } else if (kind === 'null') {
+      items.push({ type: 'null' });
+    }
+  }
+  return items;
+}
+
+function formatMessageV2(msg: IndexedMessage, testOnly: boolean) {
+  const src = msg.source ? Address.parse(msg.source).toString({ testOnly }) : '';
+  const dst = msg.destination ? Address.parse(msg.destination).toString({ testOnly }) : '';
+  const bodyHash = Buffer.from(msg.hash, 'hex').toString('base64');
+  const msgData =
+    msg.comment !== null
+      ? { '@type': 'msg.dataText', text: Buffer.from(msg.comment, 'utf8').toString('base64') }
+      : { '@type': 'msg.dataRaw', body: msg.bodyBoc };
+
+  return {
+    source: src,
+    destination: dst,
+    value: msg.value.toString(),
+    fwd_fee: msg.fwdFee.toString(),
+    ihr_fee: msg.ihrFee.toString(),
+    created_lt: msg.createdLt.toString(),
+    body_hash: bodyHash,
+    msg_data: msgData,
+    message: msg.comment ?? '',
+  };
+}
+
+function formatTransactionV2(tx: IndexedTransaction, testOnly: boolean) {
+  const otherFee = tx.totalFees > tx.storageFee ? tx.totalFees - tx.storageFee : 0n;
+  return {
+    '@type': 'raw.transaction',
+    utime: tx.utime,
+    data: tx.rawBoc,
+    transaction_id: {
+      '@type': 'internal.transactionId',
+      lt: tx.lt.toString(),
+      hash: tx.hashBase64,
+    },
+    fee: tx.totalFees.toString(),
+    storage_fee: tx.storageFee.toString(),
+    other_fee: otherFee.toString(),
+    in_msg: tx.inMsg ? formatMessageV2(tx.inMsg, testOnly) : undefined,
+    out_msgs: tx.outMsgs.map((m) => formatMessageV2(m, testOnly)),
+  };
+}
+
+export async function handleToncenterV2Method(
+  engine: ChainEngine,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<unknown> {
+  const testOnly = engine.globalId === -3;
+
+  switch (method) {
+    case 'getAddressInformation':
+    case 'getExtendedAddressInformation': {
+      const addr = Address.parse(String(params.address ?? ''));
+      const acc = await engine.getAccount(addr);
+      const lastHashB64 = Buffer.from(acc.lastTxHash, 'hex').toString('base64');
+      return {
+        '@type': 'raw.fullAccountState',
+        balance: acc.balance.toString(),
+        code: acc.codeBoc ?? '',
+        data: acc.dataBoc ?? '',
+        last_transaction_id: {
+          '@type': 'internal.transactionId',
+          lt: acc.lastTxLt.toString(),
+          hash: lastHashB64,
+        },
+        block_id: makeBlockIdExt(engine.getSeqno()),
+        frozen_hash: '',
+        sync_utime: engine.getNow(),
+        state: mapStateV2(acc.status),
+      };
+    }
+
+    case 'getAddressBalance': {
+      const addr = Address.parse(String(params.address ?? ''));
+      const acc = await engine.getAccount(addr);
+      return acc.balance.toString();
+    }
+
+    case 'getAddressState': {
+      const addr = Address.parse(String(params.address ?? ''));
+      const acc = await engine.getAccount(addr);
+      return mapStateV2(acc.status);
+    }
+
+    case 'getWalletInformation': {
+      const addr = Address.parse(String(params.address ?? ''));
+      const acc = await engine.getAccount(addr);
+      let seqno = 0;
+      const seqRes = await engine.runGetMethod(addr, 'seqno');
+      if (seqRes.success && seqRes.stack[0]?.type === 'int') {
+        seqno = Number(seqRes.stack[0].value);
+      }
+      return {
+        wallet: acc.isWallet,
+        balance: acc.balance.toString(),
+        account_state: mapStateV2(acc.status),
+        wallet_type: acc.interfaces[0] ?? 'wallet_v4r2',
+        seqno,
+        last_transaction_id: {
+          '@type': 'internal.transactionId',
+          lt: acc.lastTxLt.toString(),
+          hash: Buffer.from(acc.lastTxHash, 'hex').toString('base64'),
+        },
+      };
+    }
+
+    case 'runGetMethod': {
+      const addr = Address.parse(String(params.address ?? ''));
+      const fn = String(params.method ?? '');
+      const stack = parseToncenterStack(params.stack);
+      const res = await engine.runGetMethod(addr, fn, stack);
+      return {
+        '@type': 'smc.runResult',
+        gas_used: res.gasUsed,
+        exit_code: res.exitCode,
+        stack: formatToncenterStack(res.stack),
+      };
+    }
+
+    case 'sendBoc': {
+      const bocB64 = String(params.boc ?? '');
+      await engine.sendExternalMessage(Buffer.from(bocB64, 'base64'));
+      return { '@type': 'ok' };
+    }
+
+    case 'sendBocReturnHash': {
+      const bocB64 = String(params.boc ?? '');
+      const out = await engine.sendExternalMessage(Buffer.from(bocB64, 'base64'));
+      return {
+        '@type': 'raw.extMessageInfo',
+        hash: out.hashBase64,
+      };
+    }
+
+    case 'getTransactions': {
+      const addr = Address.parse(String(params.address ?? ''));
+      const limit = Number(params.limit ?? 10);
+      const ltParam = params.lt ? BigInt(String(params.lt)) : undefined;
+      let txs = engine.getTransactions({ address: addr.toRawString(), limit: Math.max(limit, 50) });
+      if (ltParam !== undefined) {
+        txs = txs.filter((t) => t.lt <= ltParam);
+      }
+      return txs.slice(0, limit).map((t) => formatTransactionV2(t, testOnly));
+    }
+
+    case 'estimateFee': {
+      const bodyB64 = String(params.body ?? '');
+      let totalFee = 12_000_000;
+      if (bodyB64) {
+        try {
+          const emu = await engine.emulateExternalMessage(Buffer.from(bodyB64, 'base64'));
+          if (emu.totalFees > 0n) {
+            totalFee = Number(emu.totalFees);
+          }
+        } catch {
+          // Fall back to standard estimate when body is not a full external message.
+        }
+      }
+      return {
+        '@type': 'query.fees',
+        source_fees: {
+          '@type': 'fees',
+          in_fwd_fee: Math.floor(totalFee * 0.2),
+          storage_fee: Math.floor(totalFee * 0.1),
+          gas_fee: Math.floor(totalFee * 0.6),
+          fwd_fee: Math.floor(totalFee * 0.1),
+        },
+        destination_fees: [],
+      };
+    }
+
+    case 'getMasterchainInfo': {
+      const seqno = engine.getSeqno();
+      return {
+        '@type': 'blocks.masterchainInfo',
+        last: makeBlockIdExt(seqno),
+        state_root_hash: Buffer.alloc(32, seqno & 0xff).toString('base64'),
+        init: makeBlockIdExt(1),
+      };
+    }
+
+    case 'shards': {
+      const seqno = Number(params.seqno ?? engine.getSeqno());
+      return {
+        '@type': 'blocks.shards',
+        shards: [
+          {
+            ...makeBlockIdExt(seqno),
+            workchain: 0,
+          },
+        ],
+      };
+    }
+
+    case 'getBlockTransactions': {
+      const seqno = Number(params.seqno ?? engine.getSeqno());
+      const txs = engine.getTransactions({ limit: 100 }).filter((t) => t.blockSeqno === seqno);
+      return {
+        '@type': 'blocks.transactions',
+        id: makeBlockIdExt(seqno),
+        req_count: txs.length,
+        incomplete: false,
+        transactions: txs.map((t) => ({
+          '@type': 'blocks.shortTxId',
+          mode: 7,
+          account: t.account,
+          lt: t.lt.toString(),
+          hash: t.hashBase64,
+        })),
+      };
+    }
+
+    case 'detectAddress': {
+      const addr = Address.parse(String(params.address ?? ''));
+      return {
+        raw_form: addr.toRawString(),
+        bounceable: {
+          b64: addr.toString({ bounceable: true, urlSafe: false }),
+          b64url: addr.toString({ bounceable: true, urlSafe: true }),
+        },
+        non_bounceable: {
+          b64: addr.toString({ bounceable: false, urlSafe: false }),
+          b64url: addr.toString({ bounceable: false, urlSafe: true }),
+        },
+        given_type: 'friendly',
+        test_only: testOnly,
+      };
+    }
+
+    case 'packAddress': {
+      const addr = Address.parse(String(params.address ?? ''));
+      return addr.toString({ testOnly, bounceable: true });
+    }
+
+    case 'unpackAddress': {
+      const addr = Address.parse(String(params.address ?? ''));
+      return addr.toRawString();
+    }
+
+    case 'tryLocateResultTx':
+    case 'tryLocateSourceTx': {
+      const dest = Address.parse(String(params.destination ?? '')).toRawString();
+      const createdLt = BigInt(String(params.created_lt ?? '0'));
+      const txs = engine.getTransactions({ address: dest, limit: 100 });
+      const found = txs.find((t) => t.inMsg?.createdLt === createdLt) ?? txs[0];
+      if (!found) {
+        throw new Error('Transaction not found');
+      }
+      return formatTransactionV2(found, testOnly);
+    }
+
+    default:
+      throw new Error(`Unsupported Toncenter v2 method: ${method}`);
+  }
+}
+
+export async function handleToncenterV3Route(
+  engine: ChainEngine,
+  method: string,
+  subpath: string,
+  query: URLSearchParams,
+  body: Record<string, unknown>,
+): Promise<{ status: number; payload: unknown }> {
+  if (method === 'GET' && subpath === 'masterchainInfo') {
+    const seqno = engine.getSeqno();
+    return {
+      status: 200,
+      payload: {
+        last: makeBlockIdExt(seqno),
+        first: makeBlockIdExt(1),
+      },
+    };
+  }
+
+  if (method === 'GET' && (subpath === 'accountStates' || subpath === 'walletStates')) {
+    const addresses = query.getAll('address').flatMap((v) => v.split(',')).filter(Boolean);
+    const results = await Promise.all(
+      addresses.map(async (raw) => {
+        const acc = await engine.getAccount(Address.parse(raw));
+        return {
+          address: acc.address,
+          account_state_hash: Buffer.from(acc.lastTxHash, 'hex').toString('base64'),
+          balance: acc.balance.toString(),
+          status: acc.status === 'nonexist' ? 'uninit' : acc.status,
+          code_boc: acc.codeBoc,
+          data_boc: acc.dataBoc,
+          last_transaction_lt: acc.lastTxLt.toString(),
+          last_transaction_hash: Buffer.from(acc.lastTxHash, 'hex').toString('base64'),
+        };
+      }),
+    );
+    return {
+      status: 200,
+      payload: subpath === 'walletStates' ? { wallets: results } : { accounts: results },
+    };
+  }
+
+  if (method === 'GET' && subpath === 'transactions') {
+    const addrParam = query.get('account');
+    const addr = addrParam ? Address.parse(addrParam).toRawString() : undefined;
+    const limit = Number(query.get('limit') ?? 20);
+    const txs = engine.getTransactions({ address: addr, limit });
+    return {
+      status: 200,
+      payload: {
+        transactions: txs.map((t) => ({
+          account: t.account,
+          hash: t.hashBase64,
+          lt: t.lt.toString(),
+          now: t.utime,
+          orig_status: t.origStatus,
+          end_status: t.endStatus,
+          total_fees: t.totalFees.toString(),
+          description: {
+            aborted: t.aborted,
+            destroyed: t.destroyed,
+            compute_ph: { exit_code: t.computeExitCode, gas_fees: t.computeFee.toString() },
+            action: { result_code: t.actionResultCode, total_action_fees: t.actionFee.toString() },
+          },
+          in_msg: t.inMsg
+            ? {
+                hash: Buffer.from(t.inMsg.hash, 'hex').toString('base64'),
+                source: t.inMsg.source,
+                destination: t.inMsg.destination,
+                value: t.inMsg.value.toString(),
+                opcode: t.inMsg.opcode !== null ? `0x${t.inMsg.opcode.toString(16)}` : null,
+                message_content: { body: t.inMsg.bodyBoc },
+              }
+            : null,
+          out_msgs: t.outMsgs.map((m) => ({
+            hash: Buffer.from(m.hash, 'hex').toString('base64'),
+            source: m.source,
+            destination: m.destination,
+            value: m.value.toString(),
+            opcode: m.opcode !== null ? `0x${m.opcode.toString(16)}` : null,
+            message_content: { body: m.bodyBoc },
+          })),
+        })),
+      },
+    };
+  }
+
+  if (method === 'GET' && subpath === 'traces') {
+    const addrParam = query.get('account');
+    const addr = addrParam ? Address.parse(addrParam).toRawString() : undefined;
+    const limit = Number(query.get('limit') ?? 20);
+    const traces = engine.getTraces({ address: addr, limit });
+    return {
+      status: 200,
+      payload: {
+        traces: traces.map((tr) => ({
+          trace_id: tr.traceId,
+          external_hash: tr.rootHash,
+          is_incomplete: false,
+          transactions_order: tr.transactions.map((t) => t.hashBase64),
+          actions: tr.actions.map((a) => ({
+            type: a.type,
+            success: a.status === 'ok',
+            description: a.simpleDescription,
+          })),
+        })),
+      },
+    };
+  }
+
+  if (method === 'GET' && subpath === 'jetton/masters') {
+    const addrParam = query.get('address');
+    const masters = addrParam
+      ? [engine.getJettonMaster(Address.parse(addrParam).toRawString())].filter(Boolean)
+      : engine.getJettonMasters();
+    return {
+      status: 200,
+      payload: {
+        jetton_masters: masters.map((m) => ({
+          address: m!.address,
+          total_supply: m!.totalSupply.toString(),
+          mintable: m!.mintable,
+          admin_address: m!.adminAddress,
+          jetton_content: {
+            name: m!.name,
+            symbol: m!.symbol,
+            decimals: String(m!.decimals),
+            image: m!.image,
+            description: m!.description,
+          },
+        })),
+      },
+    };
+  }
+
+  if (method === 'GET' && subpath === 'jetton/wallets') {
+    const ownerParam = query.get('owner_address');
+    if (!ownerParam) {
+      return { status: 200, payload: { jetton_wallets: [] } };
+    }
+    const ownerRaw = Address.parse(ownerParam).toRawString();
+    const wallets = engine.getAccountJettons(ownerRaw);
+    return {
+      status: 200,
+      payload: {
+        jetton_wallets: wallets.map((w) => ({
+          address: w.walletAddress,
+          balance: w.balance.toString(),
+          owner: w.ownerAddress,
+          jetton: w.masterAddress,
+        })),
+      },
+    };
+  }
+
+  if (method === 'GET' && subpath === 'nft/items') {
+    const ownerParam = query.get('owner_address');
+    const colParam = query.get('collection_address');
+    let items = ownerParam
+      ? engine.getAccountNfts(Address.parse(ownerParam).toRawString())
+      : colParam
+        ? engine.getCollectionNfts(Address.parse(colParam).toRawString())
+        : [];
+    return {
+      status: 200,
+      payload: {
+        nft_items: items.map((n) => ({
+          address: n.address,
+          collection_address: n.collectionAddress,
+          owner_address: n.ownerAddress,
+          index: String(n.index),
+          content: { name: n.name, description: n.description, image: n.image },
+        })),
+      },
+    };
+  }
+
+  if (method === 'POST' && subpath === 'message') {
+    const boc = String(body.boc ?? '');
+    const out = await engine.sendExternalMessage(Buffer.from(boc, 'base64'));
+    return {
+      status: 200,
+      payload: { message_hash: out.hashBase64, message_hash_norm: out.hash },
+    };
+  }
+
+  if (method === 'POST' && subpath === 'runGetMethod') {
+    const addr = Address.parse(String(body.address ?? ''));
+    const fn = String(body.method ?? '');
+    const stack = parseToncenterStack(body.stack);
+    const res = await engine.runGetMethod(addr, fn, stack);
+    return {
+      status: 200,
+      payload: {
+        gas_used: res.gasUsed,
+        exit_code: res.exitCode,
+        stack: formatToncenterStack(res.stack),
+      },
+    };
+  }
+
+  return { status: 404, payload: { error: `Unknown Toncenter v3 route: ${method} /api/v3/${subpath}` } };
+}

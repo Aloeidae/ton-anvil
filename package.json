@@ -1,0 +1,52 @@
+{
+  "name": "ton-anvil",
+  "version": "0.1.0",
+  "description": "Local TON dApp and Telegram Mini App harness with TonAPI v2, Toncenter v2/v3, Local TonConnect v2 bridge, and Playwright E2E fixtures",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "ton-anvil": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js"
+    },
+    "./playwright": {
+      "types": "./dist/testing/playwright.d.ts",
+      "import": "./dist/testing/playwright.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build && node --test dist/test",
+    "start": "node dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@ton/core": "^0.63.1",
+    "@ton/crypto": "^4.0.0",
+    "@ton/sandbox": "^0.45.0",
+    "@ton/ton": "^16.3.0",
+    "tweetnacl": "^1.0.3"
+  },
+  "devDependencies": {
+    "@ton-api/client": "^0.4.0",
+    "@tonconnect/sdk": "^5.1.2",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.3"
+  }
+}
