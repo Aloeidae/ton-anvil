@@ -782,7 +782,7 @@ export class LocalTonConnectBridge {
     deviceInfo: {
       platform: 'linux',
       appName: 'ton-anvil-wallet',
-      appVersion: '0.1.0',
+      appVersion: '0.2.0',
       maxProtocolVersion: 2,
       features: ['SendTransaction', { name: 'SendTransaction', maxMessages: 4 }]
     },

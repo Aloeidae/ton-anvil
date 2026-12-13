@@ -192,8 +192,15 @@ export function renderWorkbenchHtml(baseUrl: string): string {
         <h2><span>Endpoints &amp; Quick Tools</span></h2>
         <pre id="endpoints-box"></pre>
         <div class="row">
-          <button onclick="deployMockUsdt()">Deploy Mock USDT</button>
+          <button onclick="deployAndMintUsdt()">Deploy &amp; Mint 1000 mUSDT</button>
+          <button onclick="deployAndMintNft()">Deploy &amp; Mint Test NFT</button>
           <button onclick="genTmaInit()">Generate TMA initData</button>
+        </div>
+        <div class="row">
+          <button onclick="setFault('bounce')">Fault: Next Bounce</button>
+          <button onclick="setFault('out_of_gas')">Fault: Next OOG (-14)</button>
+          <button onclick="setFault(null)">Clear Fault</button>
+          <span class="muted" id="fault-label">fault: none</span>
         </div>
         <pre id="tool-output" style="display:none;"></pre>
       </section>
@@ -264,8 +271,38 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       await refresh();
     }
 
-    async function deployMockUsdt() {
-      const out = await devCall('anvil_deployMockJetton', { name: 'Mock USD Tether', symbol: 'mUSDT', decimals: 6 });
+    let activeAccountRaw = null;
+
+    async function deployAndMintUsdt() {
+      const master = await devCall('anvil_deployMockJetton', { name: 'Mock USD Tether', symbol: 'mUSDT', decimals: 6 });
+      if (master && master.address && activeAccountRaw) {
+        const wallet = await devCall('anvil_mintJetton', {
+          masterAddress: master.address,
+          recipient: activeAccountRaw,
+          amount: '1000000000'
+        });
+        showToolOutput({ master, mintedWallet: wallet });
+        return;
+      }
+      showToolOutput(master);
+    }
+
+    async function deployAndMintNft() {
+      const col = await devCall('anvil_deployMockNftCollection', { name: 'TON Anvil Pass' });
+      if (col && col.address && activeAccountRaw) {
+        const item = await devCall('anvil_mintNft', {
+          collectionAddress: col.address,
+          owner: activeAccountRaw,
+          name: 'Anvil Pass #0'
+        });
+        showToolOutput({ collection: col, mintedItem: item });
+        return;
+      }
+      showToolOutput(col);
+    }
+
+    async function setFault(kind) {
+      const out = await devCall('anvil_setNextFault', kind ? { kind } : {});
       showToolOutput(out);
     }
 
@@ -295,6 +332,9 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       if (!s) return;
 
       currentAuto = !!s.autoApprove;
+      const activeAcc = (s.accounts || []).find((a) => a.active) || (s.accounts || [])[0];
+      activeAccountRaw = activeAcc ? activeAcc.rawAddress : null;
+      document.getElementById('fault-label').textContent = s.nextFault ? 'fault: ' + s.nextFault.kind : 'fault: none';
       document.getElementById('auto-btn').textContent = 'Auto-Approve: ' + (currentAuto ? 'ON' : 'OFF');
       document.getElementById('meta-badge').textContent = s.mode + ' | ' + s.network + ' | seqno ' + s.seqno;
       document.getElementById('clock-label').textContent = 'now: ' + s.now;

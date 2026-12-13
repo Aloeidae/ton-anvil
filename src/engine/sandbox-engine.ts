@@ -24,7 +24,10 @@ import {
   nftCollectionCode,
   nftItemCode,
 } from '../contracts/compiled.js';
-import { createCachedRemoteStorageClient } from './fork-cache.js';
+import {
+  createCachedRemoteStorageClient,
+  createTonCenterRemoteStorageClient,
+} from './fork-cache.js';
 import { ChainIndexer, type IndexerSnapshotState } from './indexer.js';
 import {
   buildSignedExternalTransfer,
@@ -41,6 +44,7 @@ import type {
   IndexedTransaction,
   JettonMasterRecord,
   JettonWalletRecord,
+  NextFaultRule,
   NftCollectionRecord,
   NftItemRecord,
   OutgoingWalletMessage,
@@ -56,8 +60,8 @@ interface SavedSnapshot {
 }
 
 const DEFAULT_FORK_ENDPOINTS: Record<string, string> = {
-  mainnet: 'https://mainnet-v4.tonhubapi.com',
-  testnet: 'https://testnet-v4.tonhubapi.com',
+  mainnet: 'https://toncenter.com/api/v2',
+  testnet: 'https://testnet.toncenter.com/api/v2',
 };
 
 function mapAccountStateType(stateType: string): AccountStatus {
@@ -147,6 +151,7 @@ export class SandboxEngine implements ChainEngine {
   private snapshots = new Map<string, SavedSnapshot>();
   private nextSnapshotNum = 1;
   private initialSnapshot!: SavedSnapshot;
+  private nextFault: NextFaultRule | null = null;
 
   private readonly walletCount: number;
   private readonly initialBalance: bigint;
@@ -186,12 +191,37 @@ export class SandboxEngine implements ChainEngine {
   }
 
   private async init(): Promise<void> {
+    this.wallets = await deriveSeededWallets({
+      count: this.walletCount,
+      version: this.walletVersion,
+      globalId: this.globalId,
+      mnemonic: this.mnemonic,
+    });
+    const seededSet = new Set(this.wallets.map((w) => w.rawAddress));
+
     if (this.forkSpec) {
       const endpoint = DEFAULT_FORK_ENDPOINTS[this.forkSpec] ?? this.forkSpec;
-      const client4 = new TonClient4({ endpoint });
-      const baseClient = wrapTonClient4ForRemote(client4);
+      const isTonCenter = endpoint.includes('/api/v2');
+      let baseClient = isTonCenter
+        ? createTonCenterRemoteStorageClient(endpoint, {
+            apiKey: process.env.TONCENTER_API_KEY,
+            skipAddresses: seededSet,
+          })
+        : wrapTonClient4ForRemote(new TonClient4({ endpoint }));
+      if (!isTonCenter) {
+        const rawInner = baseClient;
+        baseClient = {
+          getLastBlockSeqno: () => rawInner.getLastBlockSeqno(),
+          getAccount: async (seqno, address) => {
+            if (seededSet.has(address.toRawString())) {
+              return { balance: 0n, state: { type: 'uninit' } };
+            }
+            return rawInner.getAccount(seqno, address);
+          },
+        };
+      }
       const remoteClient = this.forkCacheDir
-        ? createCachedRemoteStorageClient(baseClient, this.forkCacheDir)
+        ? createCachedRemoteStorageClient(baseClient, this.forkCacheDir, seededSet)
         : baseClient;
       this.blockchain = await Blockchain.create({
         storage: new RemoteBlockchainStorage(remoteClient, this.forkBlock),
@@ -201,12 +231,6 @@ export class SandboxEngine implements ChainEngine {
     }
 
     this.blockchain.now = Math.floor(Date.now() / 1000);
-    this.wallets = await deriveSeededWallets({
-      count: this.walletCount,
-      version: this.walletVersion,
-      globalId: this.globalId,
-      mnemonic: this.mnemonic,
-    });
 
     this.walletByRaw.clear();
     for (const w of this.wallets) {
@@ -343,6 +367,60 @@ export class SandboxEngine implements ChainEngine {
   async sendExternalMessage(boc: Buffer): Promise<SendMessageOutcome> {
     const cell = Cell.fromBoc(boc)[0];
     const parsed = loadMessage(cell.beginParse());
+    const extHash = cell.hash().toString('hex');
+
+    if (this.nextFault) {
+      const fault = this.nextFault;
+      this.nextFault = null;
+      if (fault.kind === 'delay_ms') {
+        const waitMs = Math.max(0, Math.min(fault.delayMs ?? 250, 10_000));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      } else if (fault.kind === 'out_of_gas' || fault.kind === 'bounce') {
+        const snap = this.blockchain.snapshot();
+        const result = await this.blockchain.sendMessage(parsed);
+        const trace = this.indexer.buildTrace(result.transactions, false);
+        await this.blockchain.loadFrom(snap);
+
+        const exitCode =
+          fault.exitCode ?? (fault.kind === 'out_of_gas' ? -14 : 0xffff);
+        const targetRaw = fault.targetAddress
+          ? Address.parse(fault.targetAddress).toRawString()
+          : null;
+
+        for (let i = 0; i < trace.transactions.length; i++) {
+          const tx = trace.transactions[i];
+          const isMatch = targetRaw
+            ? tx.account === targetRaw
+            : i === trace.transactions.length - 1;
+          if (isMatch) {
+            tx.success = false;
+            tx.aborted = true;
+            tx.computeExitCode = exitCode;
+            if (fault.kind === 'bounce' && tx.inMsg) {
+              tx.inMsg.bounced = true;
+            }
+          }
+        }
+        for (const act of trace.actions) {
+          act.status = 'failed';
+          act.simpleDescription = `${act.simpleDescription} [injected ${fault.kind}]`;
+        }
+
+        const endBalances = new Map<string, bigint>();
+        for (const addrStr of trace.accountsInvolved) {
+          const sc = await this.blockchain.getContract(Address.parse(addrStr));
+          endBalances.set(addrStr, sc.balance);
+        }
+        this.indexer.recordTrace(trace, endBalances);
+
+        return {
+          hash: extHash,
+          hashBase64: Buffer.from(extHash, 'hex').toString('base64'),
+          trace,
+        };
+      }
+    }
+
     const result = await this.blockchain.sendMessage(parsed);
 
     const trace = this.indexer.buildTrace(result.transactions, false);
@@ -355,7 +433,6 @@ export class SandboxEngine implements ChainEngine {
     this.indexer.recordTrace(trace, endBalances);
     await this.syncTokenStateFromTrace(trace);
 
-    const extHash = cell.hash().toString('hex');
     return {
       hash: extHash,
       hashBase64: Buffer.from(extHash, 'hex').toString('base64'),
@@ -609,6 +686,15 @@ export class SandboxEngine implements ChainEngine {
   setTime(unixSeconds: number): number {
     this.blockchain.now = unixSeconds;
     return unixSeconds;
+  }
+
+  setNextFault(rule: NextFaultRule | null): NextFaultRule | null {
+    this.nextFault = rule ? { ...rule } : null;
+    return this.nextFault;
+  }
+
+  getNextFault(): NextFaultRule | null {
+    return this.nextFault ? { ...this.nextFault } : null;
   }
 
   snapshot(): string {

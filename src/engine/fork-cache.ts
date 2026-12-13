@@ -79,10 +79,98 @@ function deserializeAccount(raw: CachedAccountJson): Awaited<ReturnType<RemoteBl
   };
 }
 
-// Persists forked account states by (seqno, address) so repeated CI runs avoid TonClient4 rate limits.
+async function fetchWithRetry(url: string, headers: Record<string, string>, retries = 3): Promise<Response> {
+  let attempt = 0;
+  while (true) {
+    const res = await fetch(url, { headers });
+    if ((res.status === 429 || res.status === 503) && attempt < retries) {
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, 1100 * attempt));
+      continue;
+    }
+    return res;
+  }
+}
+
+// Persists forked account states by (seqno, address) so repeated CI runs avoid upstream rate limits.
+export function createTonCenterRemoteStorageClient(
+  baseUrl: string,
+  opts?: { apiKey?: string; skipAddresses?: Set<string> },
+): RemoteBlockchainStorageClient {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (opts?.apiKey) headers['X-API-Key'] = opts.apiKey;
+
+  return {
+    async getLastBlockSeqno(): Promise<number> {
+      const res = await fetchWithRetry(`${cleanBase}/getMasterchainInfo`, headers);
+      if (!res.ok) {
+        throw new Error(`Toncenter getMasterchainInfo HTTP ${res.status}`);
+      }
+      const json = (await res.json()) as { ok: boolean; result?: { last?: { seqno?: number } }; error?: string };
+      if (!json.ok || !json.result?.last?.seqno) {
+        throw new Error(`Toncenter getMasterchainInfo failed: ${json.error ?? 'missing seqno'}`);
+      }
+      return json.result.last.seqno;
+    },
+
+    async getAccount(_seqno: number, address: Address) {
+      if (opts?.skipAddresses?.has(address.toRawString())) {
+        return { balance: 0n, state: { type: 'uninit' as const } };
+      }
+      const url = `${cleanBase}/getAddressInformation?address=${encodeURIComponent(address.toRawString())}`;
+      const res = await fetchWithRetry(url, headers);
+      if (!res.ok) {
+        throw new Error(`Toncenter getAddressInformation HTTP ${res.status}`);
+      }
+      const json = (await res.json()) as {
+        ok: boolean;
+        error?: string;
+        result?: {
+          balance?: string | number;
+          state?: string;
+          code?: string;
+          data?: string;
+          frozen_hash?: string;
+          last_transaction_id?: { lt?: string; hash?: string };
+        };
+      };
+      if (!json.ok || !json.result) {
+        throw new Error(`Toncenter getAddressInformation failed: ${json.error ?? 'unknown error'}`);
+      }
+      const info = json.result;
+      let state: AccountState = { type: 'uninit' };
+      if (info.state === 'active') {
+        state = {
+          type: 'active',
+          state: {
+            code: info.code ? Cell.fromBase64(info.code) : null,
+            data: info.data ? Cell.fromBase64(info.data) : null,
+          },
+        };
+      } else if (info.state === 'frozen' && info.frozen_hash) {
+        state = {
+          type: 'frozen',
+          stateHash: BigInt(`0x${Buffer.from(info.frozen_hash, 'base64').toString('hex')}`),
+        };
+      }
+      const lt = info.last_transaction_id?.lt ? BigInt(info.last_transaction_id.lt) : 0n;
+      const hash = info.last_transaction_id?.hash
+        ? Buffer.from(info.last_transaction_id.hash, 'base64')
+        : null;
+      return {
+        balance: BigInt(String(info.balance ?? '0')),
+        state,
+        ...(lt > 0n && hash && hash.length === 32 ? { lastTransaction: { lt, hash } } : {}),
+      };
+    },
+  };
+}
+
 export function createCachedRemoteStorageClient(
   inner: RemoteBlockchainStorageClient,
   cacheDir: string,
+  skipAddresses?: Set<string>,
 ): RemoteBlockchainStorageClient {
   mkdirSync(cacheDir, { recursive: true });
   const seqnoFile = join(cacheDir, 'last-seqno.json');
@@ -103,6 +191,9 @@ export function createCachedRemoteStorageClient(
     },
 
     async getAccount(seqno: number, address: Address) {
+      if (skipAddresses?.has(address.toRawString())) {
+        return { balance: 0n, state: { type: 'uninit' as const } };
+      }
       const safeAddr = address.toRawString().replace(':', '_');
       const blockDir = join(cacheDir, String(seqno));
       const file = join(blockDir, `${safeAddr}.json`);

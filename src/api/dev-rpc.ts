@@ -3,7 +3,7 @@ import {
   generateTelegramInitData,
   type LocalTonConnectBridge,
 } from '../tonconnect/bridge.js';
-import type { ChainEngine } from '../types.js';
+import type { ChainEngine, NextFaultRule } from '../types.js';
 
 function jsonSafe(val: unknown): unknown {
   return JSON.parse(
@@ -78,6 +78,27 @@ export async function handleDevMethod(
     case 'anvil_setTime': {
       const timestamp = Number(params.timestamp ?? Math.floor(Date.now() / 1000));
       return { now: engine.setTime(timestamp) };
+    }
+
+    case 'anvil_setNextFault': {
+      if (!params.kind) {
+        return { nextFault: engine.setNextFault(null) };
+      }
+      const kind = String(params.kind);
+      if (kind !== 'bounce' && kind !== 'out_of_gas' && kind !== 'delay_ms') {
+        throw new Error(`Unsupported fault kind: ${kind}`);
+      }
+      const rule: NextFaultRule = {
+        kind,
+        ...(params.targetAddress ? { targetAddress: String(params.targetAddress) } : {}),
+        ...(params.exitCode !== undefined ? { exitCode: Number(params.exitCode) } : {}),
+        ...(params.delayMs !== undefined ? { delayMs: Number(params.delayMs) } : {}),
+      };
+      return { nextFault: engine.setNextFault(rule) };
+    }
+
+    case 'anvil_getNextFault': {
+      return { nextFault: engine.getNextFault() };
     }
 
     case 'anvil_snapshot':
@@ -221,6 +242,7 @@ export async function handleDevMethod(
         sessions: bridge.listSessions(),
         traces: engine.getTraces({ limit: 30 }),
         jettons: engine.getJettonMasters(),
+        nextFault: engine.getNextFault(),
       });
     }
 

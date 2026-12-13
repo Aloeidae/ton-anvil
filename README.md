@@ -52,7 +52,7 @@ const tonApi = new TonApiClient({ baseUrl: 'http://127.0.0.1:8081' });
 | `GET /tonconnect-manifest.json` | CORS-enabled local manifest proxy |
 | `GET /wallets-list.json` | TonConnect wallet list advertising `TON Anvil Wallet` |
 | `GET /tonconnect-inject.js` | Drop-in browser script registering `window.tonAnvilWallet.tonconnect` |
-| `POST /rpc`, `GET/POST /_dev/*` | Dev control API (`anvil_snapshot`, `anvil_revert`, `anvil_increaseTime`, `anvil_fund`, `anvil_deployMockJetton`, `anvil_generateTmaInitData`) |
+| `POST /rpc`, `GET/POST /_dev/*` | Dev control API (`anvil_snapshot`, `anvil_revert`, `anvil_increaseTime`, `anvil_fund`, `anvil_deployMockJetton`, `anvil_setNextFault`, `anvil_generateTmaInitData`) |
 
 ## CLI Reference
 
@@ -111,6 +111,7 @@ contracts/
   nft_item.tolk             TEP-62 NFT Item with transfer and static data getter
 scripts/
   compile-contracts.mjs     Compiles contracts/*.tolk into src/contracts/compiled.ts
+  live-fork-smoke.mjs       Live mainnet fork smoke check against USDt Jetton Master
 src/
   cli.ts                    CLI entry point and startup banner
   index.ts                  Public library exports

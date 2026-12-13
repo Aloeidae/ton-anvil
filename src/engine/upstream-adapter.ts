@@ -17,6 +17,7 @@ import type {
   IndexedTransaction,
   JettonMasterRecord,
   JettonWalletRecord,
+  NextFaultRule,
   NftCollectionRecord,
   NftItemRecord,
   OutgoingWalletMessage,
@@ -135,6 +136,7 @@ export class UpstreamAdapter implements ChainEngine {
   private traceById = new Map<string, IndexedTrace>();
   private seqno = 1;
   private timeOffset = 0;
+  private nextFault: NextFaultRule | null = null;
 
   private readonly knownCodeHashes = new Map<string, { iface: string; methods: string[] }>([
     [jettonMinterCode().hash().toString('hex'), { iface: 'jetton_master', methods: ['get_jetton_data', 'get_wallet_address'] }],
@@ -515,6 +517,15 @@ export class UpstreamAdapter implements ChainEngine {
   setTime(unixSeconds: number): number {
     this.timeOffset = unixSeconds - Math.floor(Date.now() / 1000);
     return this.getNow();
+  }
+
+  setNextFault(rule: NextFaultRule | null): NextFaultRule | null {
+    this.nextFault = rule ? { ...rule } : null;
+    return this.nextFault;
+  }
+
+  getNextFault(): NextFaultRule | null {
+    return this.nextFault ? { ...this.nextFault } : null;
   }
 
   snapshot(): string {

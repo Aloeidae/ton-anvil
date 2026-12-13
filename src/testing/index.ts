@@ -1,7 +1,7 @@
 import { Address, toNano } from '@ton/core';
 import { TonAnvilServer } from '../server.js';
 import { generateTelegramInitData } from '../tonconnect/bridge.js';
-import type { SeededWallet, TonAnvilOptions } from '../types.js';
+import type { NextFaultRule, SeededWallet, TonAnvilOptions } from '../types.js';
 
 export { generateTelegramInitData };
 
@@ -19,6 +19,7 @@ export interface TonAnvilTestHarness {
   revert(snapshotId: string): Promise<boolean>;
   increaseTime(seconds: number): number;
   setTime(unixSeconds: number): number;
+  setNextFault(rule: NextFaultRule | null): NextFaultRule | null;
   setAutoApprove(enabled: boolean): void;
   selectWallet(index: number): SeededWallet;
   approveNext(): void;
@@ -77,6 +78,10 @@ export async function startTonAnvil(opts: TonAnvilOptions = {}): Promise<TonAnvi
 
     setTime(unixSeconds) {
       return server.engine.setTime(unixSeconds);
+    },
+
+    setNextFault(rule) {
+      return server.engine.setNextFault(rule);
     },
 
     setAutoApprove(enabled) {

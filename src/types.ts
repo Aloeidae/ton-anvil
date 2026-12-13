@@ -181,6 +181,13 @@ export interface OutgoingWalletMessage {
   bounce?: boolean;
 }
 
+export interface NextFaultRule {
+  kind: 'bounce' | 'out_of_gas' | 'delay_ms';
+  targetAddress?: string;
+  exitCode?: number;
+  delayMs?: number;
+}
+
 export interface ChainEngine {
   readonly mode: 'sandbox' | 'upstream';
   readonly globalId: number;
@@ -198,6 +205,8 @@ export interface ChainEngine {
   setCodeData(address: Address, code: Cell | null, data: Cell | null): Promise<AccountSnapshot>;
   increaseTime(seconds: number): number;
   setTime(unixSeconds: number): number;
+  setNextFault(rule: NextFaultRule | null): NextFaultRule | null;
+  getNextFault(): NextFaultRule | null;
   snapshot(): string;
   revert(snapshotId: string): Promise<boolean>;
   reset(): Promise<void>;
