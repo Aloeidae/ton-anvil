@@ -172,6 +172,10 @@ describe('P0/P1: Fault injection, browser bridge VM E2E, and Workbench UI', () =
       assert.ok(html.includes('Deploy &amp; Mint 1000 mUSDT'));
       assert.ok(html.includes('Deploy &amp; Mint Test NFT'));
       assert.ok(html.includes('Fault: Next Bounce'));
+      assert.ok(html.includes('toggleTheme()'));
+      for (const m of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+        new Function(m[1]);
+      }
 
       const summaryRes = await fetch(`${anvil.url}/rpc`, {
         method: 'POST',
