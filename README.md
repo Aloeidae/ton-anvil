@@ -10,7 +10,7 @@ Local TON dApp and Telegram Mini App harness backed by `@ton/sandbox` (WASM TVM)
 
 - **Offline dApp & Telegram Mini App development:** Run `@tonconnect/ui-react`, `@ton-api/client`, and `@ton/ton` against `http://127.0.0.1:8081` with zero ngrok tunnels, zero `MANIFEST_NOT_FOUND` errors, and zero testnet flakiness.
 - **Native cross-platform local TVM:** Boots in under a second on Windows, macOS, and Linux with no Docker, Java, or WSL required.
-- **Deterministic CI & Playwright E2E tests:** Spawn isolated `ton-anvil` instances on ephemeral ports (`port: 0`), auto-approve or reject TonConnect transactions, verify real Ed25519 `ton_proof` signatures, mint mock Jettons/NFTs, advance time, and snapshot/revert state between tests.
+- **Deterministic CI & Playwright E2E tests:** Spawn isolated `ton-anvil` instances on ephemeral ports (`port: 0`), auto-approve or reject TonConnect transactions, verify real Ed25519 `ton_proof` signatures, deploy executable TEP-74 Jettons and TEP-62 NFTs (compiled from Tolk 1.5), advance time, and snapshot/revert state between tests.
 - **Companion to `acton simulator`:** Run `ton-anvil --upstream http://127.0.0.1:<port>` in front of Acton's simulator to add TonAPI v2 translation, Local TonConnect, and Playwright fixtures without switching execution engines.
 
 ## Quick Start
@@ -67,6 +67,7 @@ const tonApi = new TonApiClient({ baseUrl: 'http://127.0.0.1:8081' });
 | `--mnemonic <words>` | dev default | Custom 24-word root mnemonic |
 | `--fork <net\|url>` | none | Fork state from `mainnet`, `testnet`, or a `TonClient4` endpoint |
 | `--fork-block <seqno>` | latest | Pin remote fork to a specific masterchain seqno |
+| `--fork-cache <dir>` | none | Cache forked account states on disk to avoid upstream rate limits |
 | `--upstream <url>` | none | Companion mode: proxy execution to an upstream Toncenter URL |
 | `--auto-approve` | `false` | Auto-approve incoming TonConnect `sendTransaction` and `signData` requests |
 | `--load <file>` | none | Restore chain state from an exported snapshot JSON file |
@@ -103,16 +104,26 @@ npx ton-anvil --upstream http://127.0.0.1:8080 --port 8081 --auto-approve
 ## Repo Map
 
 ```text
+contracts/
+  jetton_minter.tolk        TEP-74 Jetton Minter (Tolk 1.5)
+  jetton_wallet.tolk        TEP-74 Jetton Wallet with transfer, burn, and bounce recovery
+  nft_collection.tolk       TEP-62 NFT Collection (Tolk 1.5)
+  nft_item.tolk             TEP-62 NFT Item with transfer and static data getter
+scripts/
+  compile-contracts.mjs     Compiles contracts/*.tolk into src/contracts/compiled.ts
 src/
   cli.ts                    CLI entry point and startup banner
   index.ts                  Public library exports
   server.ts                 HTTP router, CORS, and SSE wiring
   types.ts                  Shared engine, indexer, and API types
+  contracts/
+    compiled.ts             Precompiled TVM bytecode cells for TEP-74 and TEP-62
   engine/
     wallets.ts              Deterministic v4r2/v5r1 seeding, signing, and ton_proof
     indexer.ts              In-memory tx/trace/action classifier and Jetton/NFT index
+    fork-cache.ts           Disk cache for forked remote account states
     sandbox-engine.ts       @ton/sandbox WASM TVM engine, forks, and snapshots
-    upstream-adapter.ts     Acton/Toncenter companion proxy adapter
+    upstream-adapter.ts     Acton/Toncenter companion proxy adapter with tx/trace sync
   api/
     tonapi.ts               TonAPI v2 REST and SSE handlers
     toncenter.ts            Toncenter v2 JSON-RPC and v3 REST handlers

@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
 import {
   Address,
   beginCell,
   Cell,
+  contractAddress,
   loadMessage,
   toNano,
   type TupleItem,
@@ -18,6 +18,13 @@ import {
   type BlockchainSnapshot,
 } from '@ton/sandbox';
 import { TonClient4 } from '@ton/ton';
+import {
+  jettonMinterCode,
+  jettonWalletCode,
+  nftCollectionCode,
+  nftItemCode,
+} from '../contracts/compiled.js';
+import { createCachedRemoteStorageClient } from './fork-cache.js';
 import { ChainIndexer, type IndexerSnapshotState } from './indexer.js';
 import {
   buildSignedExternalTransfer,
@@ -59,9 +66,73 @@ function mapAccountStateType(stateType: string): AccountStatus {
   return 'uninit';
 }
 
-function deterministicAddress(seed: string): Address {
-  const hash = createHash('sha256').update(seed).digest();
-  return new Address(0, hash);
+function buildJettonMinterData(params: {
+  totalSupply: bigint;
+  adminAddress: Address;
+  content: Cell;
+  walletCode: Cell;
+}): Cell {
+  return beginCell()
+    .storeCoins(params.totalSupply)
+    .storeAddress(params.adminAddress)
+    .storeRef(params.content)
+    .storeRef(params.walletCode)
+    .endCell();
+}
+
+function buildJettonWalletData(params: {
+  balance: bigint;
+  ownerAddress: Address;
+  minterAddress: Address;
+  walletCode: Cell;
+}): Cell {
+  return beginCell()
+    .storeCoins(params.balance)
+    .storeAddress(params.ownerAddress)
+    .storeAddress(params.minterAddress)
+    .storeRef(params.walletCode)
+    .endCell();
+}
+
+function buildNftCollectionData(params: {
+  ownerAddress: Address;
+  nextItemIndex: bigint;
+  content: Cell;
+  itemCode: Cell;
+}): Cell {
+  return beginCell()
+    .storeAddress(params.ownerAddress)
+    .storeUint(params.nextItemIndex, 64)
+    .storeRef(params.content)
+    .storeRef(params.itemCode)
+    .endCell();
+}
+
+function buildNftItemInitData(index: bigint, collectionAddress: Address): Cell {
+  return beginCell().storeUint(index, 64).storeAddress(collectionAddress).endCell();
+}
+
+function buildNftItemData(params: {
+  index: bigint;
+  collectionAddress: Address;
+  ownerAddress: Address;
+  content: Cell;
+}): Cell {
+  return beginCell()
+    .storeUint(params.index, 64)
+    .storeAddress(params.collectionAddress)
+    .storeAddress(params.ownerAddress)
+    .storeRef(params.content)
+    .endCell();
+}
+
+function parseSliceAddress(item: TupleItem | undefined): Address | null {
+  if (!item || (item.type !== 'slice' && item.type !== 'cell')) return null;
+  try {
+    return item.cell.beginParse().loadAddress();
+  } catch {
+    return null;
+  }
 }
 
 export class SandboxEngine implements ChainEngine {
@@ -83,6 +154,9 @@ export class SandboxEngine implements ChainEngine {
   private readonly mnemonic?: string;
   private readonly forkSpec?: string;
   private readonly forkBlock?: number;
+  private readonly forkCacheDir?: string;
+  private readonly jettonWalletCodeHash = jettonWalletCode().hash().toString('hex');
+  private readonly nftItemCodeHash = nftItemCode().hash().toString('hex');
 
   private constructor(opts: TonAnvilOptions) {
     this.walletCount = opts.accounts ?? 10;
@@ -91,6 +165,7 @@ export class SandboxEngine implements ChainEngine {
     this.mnemonic = opts.mnemonic;
     this.forkSpec = opts.fork;
     this.forkBlock = opts.forkBlock;
+    this.forkCacheDir = opts.forkCacheDir;
 
     if (opts.fork === 'mainnet') {
       this.network = 'mainnet';
@@ -114,8 +189,12 @@ export class SandboxEngine implements ChainEngine {
     if (this.forkSpec) {
       const endpoint = DEFAULT_FORK_ENDPOINTS[this.forkSpec] ?? this.forkSpec;
       const client4 = new TonClient4({ endpoint });
+      const baseClient = wrapTonClient4ForRemote(client4);
+      const remoteClient = this.forkCacheDir
+        ? createCachedRemoteStorageClient(baseClient, this.forkCacheDir)
+        : baseClient;
       this.blockchain = await Blockchain.create({
-        storage: new RemoteBlockchainStorage(wrapTonClient4ForRemote(client4), this.forkBlock),
+        storage: new RemoteBlockchainStorage(remoteClient, this.forkBlock),
       });
     } else {
       this.blockchain = await Blockchain.create();
@@ -192,6 +271,17 @@ export class SandboxEngine implements ChainEngine {
       interfaces.push('nft_item');
       getMethods.push('get_nft_data');
     }
+    if (acc && acc.storage.state.type === 'active' && acc.storage.state.state.code) {
+      const codeHash = acc.storage.state.state.code.hash().toString('hex');
+      if (codeHash === this.jettonWalletCodeHash && !interfaces.includes('jetton_wallet')) {
+        interfaces.push('jetton_wallet');
+        getMethods.push('get_wallet_data');
+      }
+      if (codeHash === this.nftItemCodeHash && !interfaces.includes('nft_item')) {
+        interfaces.push('nft_item');
+        getMethods.push('get_nft_data');
+      }
+    }
 
     if (!acc) {
       return {
@@ -263,6 +353,7 @@ export class SandboxEngine implements ChainEngine {
     }
 
     this.indexer.recordTrace(trace, endBalances);
+    await this.syncTokenStateFromTrace(trace);
 
     const extHash = cell.hash().toString('hex');
     return {
@@ -270,6 +361,77 @@ export class SandboxEngine implements ChainEngine {
       hashBase64: Buffer.from(extHash, 'hex').toString('base64'),
       trace,
     };
+  }
+
+  private async syncTokenStateFromTrace(trace: IndexedTrace): Promise<void> {
+    for (const addrStr of trace.accountsInvolved) {
+      const addr = Address.parse(addrStr);
+      const sc = await this.blockchain.getContract(addr);
+      const acc = sc.account.account;
+      if (!acc || acc.storage.state.type !== 'active' || !acc.storage.state.state.code) {
+        continue;
+      }
+      const codeHash = acc.storage.state.state.code.hash().toString('hex');
+
+      const master = this.indexer.getJettonMaster(addrStr);
+      if (master) {
+        const res = await this.runGetMethod(addr, 'get_jetton_data');
+        if (res.success && res.stack[0]?.type === 'int') {
+          master.totalSupply = res.stack[0].value;
+          this.indexer.registerJettonMaster(master);
+        }
+        continue;
+      }
+
+      if (codeHash === this.jettonWalletCodeHash) {
+        const res = await this.runGetMethod(addr, 'get_wallet_data');
+        if (res.success && res.stack.length >= 3 && res.stack[0]?.type === 'int') {
+          const owner = parseSliceAddress(res.stack[1]);
+          const minter = parseSliceAddress(res.stack[2]);
+          if (owner && minter) {
+            this.indexer.upsertJettonWallet({
+              walletAddress: addrStr,
+              ownerAddress: owner.toRawString(),
+              masterAddress: minter.toRawString(),
+              balance: res.stack[0].value,
+            });
+          }
+        }
+        continue;
+      }
+
+      const col = this.indexer.getNftCollection(addrStr);
+      if (col) {
+        const res = await this.runGetMethod(addr, 'get_collection_data');
+        if (res.success && res.stack[0]?.type === 'int') {
+          col.nextItemIndex = Number(res.stack[0].value);
+          this.indexer.registerNftCollection(col);
+        }
+        continue;
+      }
+
+      if (codeHash === this.nftItemCodeHash) {
+        const res = await this.runGetMethod(addr, 'get_nft_data');
+        if (res.success && res.stack.length >= 4 && res.stack[0]?.type === 'int' && res.stack[0].value !== 0n) {
+          const index = res.stack[1]?.type === 'int' ? Number(res.stack[1].value) : 0;
+          const collectionAddr = parseSliceAddress(res.stack[2]);
+          const ownerAddr = parseSliceAddress(res.stack[3]);
+          if (collectionAddr && ownerAddr) {
+            const existing = this.indexer.getNftItem(addrStr);
+            const colRec = this.indexer.getNftCollection(collectionAddr.toRawString());
+            this.indexer.upsertNftItem({
+              address: addrStr,
+              collectionAddress: collectionAddr.toRawString(),
+              ownerAddress: ownerAddr.toRawString(),
+              index,
+              name: existing?.name ?? `${colRec?.name ?? 'NFT'} #${index}`,
+              description: existing?.description ?? colRec?.description ?? '',
+              image: existing?.image ?? colRec?.image ?? '',
+            });
+          }
+        }
+      }
+    }
   }
 
   async emulateExternalMessage(boc: Buffer): Promise<EmulationOutcome> {
@@ -552,20 +714,24 @@ export class SandboxEngine implements ChainEngine {
     description?: string;
   }): Promise<JettonMasterRecord> {
     const admin = params.adminAddress ?? this.wallets[0].address;
-    const addr = deterministicAddress(
-      `ton-anvil-jetton:${params.symbol}:${params.name}:${admin.toRawString()}`,
-    );
-    const dataCell = beginCell()
-      .storeUint(0x6a657474, 32)
-      .storeStringTail(params.symbol)
+    const minterCode = jettonMinterCode();
+    const walletCode = jettonWalletCode();
+    const contentCell = beginCell()
+      .storeUint(0x01, 8)
+      .storeStringTail(`ton-anvil://jetton/${params.symbol}/${params.name}`)
       .endCell();
-    // Minimal active placeholder account on-chain so Toncenter/TonAPI account queries succeed.
-    const codeCell = beginCell().endCell();
+    const dataCell = buildJettonMinterData({
+      totalSupply: 0n,
+      adminAddress: admin,
+      content: contentCell,
+      walletCode,
+    });
+    const addr = contractAddress(0, { code: minterCode, data: dataCell });
     await this.blockchain.setShardAccount(
       addr,
       createShardAccount({
         address: addr,
-        code: codeCell,
+        code: minterCode,
         data: dataCell,
         balance: toNano('1'),
       }),
@@ -597,29 +763,71 @@ export class SandboxEngine implements ChainEngine {
       throw new Error(`Mock jetton master not found: ${masterRaw}`);
     }
 
+    const walletCode = jettonWalletCode();
     const ownerRaw = recipient.toRawString();
-    const walletAddr = deterministicAddress(`ton-anvil-jw:${masterRaw}:${ownerRaw}`);
-    const existing = this.indexer
-      .getAccountJettons(ownerRaw)
-      .find((w) => w.masterAddress === masterRaw);
-    const nextBalance = (existing?.balance ?? 0n) + amount;
+    const zeroWalletData = buildJettonWalletData({
+      balance: 0n,
+      ownerAddress: recipient,
+      minterAddress: masterAddress,
+      walletCode,
+    });
+    const walletAddr = contractAddress(0, { code: walletCode, data: zeroWalletData });
 
-    const dataCell = beginCell()
-      .storeCoins(nextBalance)
-      .storeAddress(recipient)
-      .storeAddress(masterAddress)
-      .endCell();
+    let currentBal = 0n;
+    const existingRes = await this.runGetMethod(walletAddr, 'get_wallet_data');
+    if (existingRes.success && existingRes.stack[0]?.type === 'int') {
+      currentBal = existingRes.stack[0].value;
+    } else {
+      const existing = this.indexer
+        .getAccountJettons(ownerRaw)
+        .find((w) => w.masterAddress === masterRaw);
+      currentBal = existing?.balance ?? 0n;
+    }
+    const nextBalance = currentBal + amount;
+
+    const walletData = buildJettonWalletData({
+      balance: nextBalance,
+      ownerAddress: recipient,
+      minterAddress: masterAddress,
+      walletCode,
+    });
+    const existingWalletSc = await this.blockchain.getContract(walletAddr);
+    const walletTonBal = existingWalletSc.balance > toNano('0.2') ? existingWalletSc.balance : toNano('0.2');
     await this.blockchain.setShardAccount(
       walletAddr,
       createShardAccount({
         address: walletAddr,
-        code: beginCell().endCell(),
-        data: dataCell,
-        balance: toNano('0.1'),
+        code: walletCode,
+        data: walletData,
+        balance: walletTonBal,
       }),
     );
 
     master.totalSupply += amount;
+    const masterSc = await this.blockchain.getContract(masterAddress);
+    const masterAcc = masterSc.account.account;
+    if (masterAcc && masterAcc.storage.state.type === 'active' && masterAcc.storage.state.state.data) {
+      const ds = masterAcc.storage.state.state.data.beginParse();
+      ds.loadCoins();
+      const adminAddress = ds.loadAddress();
+      const content = ds.loadRef();
+      const storedWalletCode = ds.loadRef();
+      const updatedMasterData = buildJettonMinterData({
+        totalSupply: master.totalSupply,
+        adminAddress,
+        content,
+        walletCode: storedWalletCode,
+      });
+      await this.blockchain.setShardAccount(
+        masterAddress,
+        createShardAccount({
+          address: masterAddress,
+          code: masterAcc.storage.state.state.code ?? jettonMinterCode(),
+          data: updatedMasterData,
+          balance: masterSc.balance,
+        }),
+      );
+    }
     this.indexer.registerJettonMaster(master);
 
     const record: JettonWalletRecord = {
@@ -639,19 +847,25 @@ export class SandboxEngine implements ChainEngine {
     image?: string;
   }): Promise<NftCollectionRecord> {
     const owner = params.ownerAddress ?? this.wallets[0].address;
-    const addr = deterministicAddress(
-      `ton-anvil-nft-col:${params.name}:${owner.toRawString()}`,
-    );
+    const colCode = nftCollectionCode();
+    const itemCode = nftItemCode();
     const contentCell = beginCell()
       .storeUint(0x01, 8)
       .storeStringTail(params.name)
       .endCell();
+    const dataCell = buildNftCollectionData({
+      ownerAddress: owner,
+      nextItemIndex: 0n,
+      content: contentCell,
+      itemCode,
+    });
+    const addr = contractAddress(0, { code: colCode, data: dataCell });
     await this.blockchain.setShardAccount(
       addr,
       createShardAccount({
         address: addr,
-        code: beginCell().endCell(),
-        data: contentCell,
+        code: colCode,
+        data: dataCell,
         balance: toNano('1'),
       }),
     );
@@ -681,23 +895,51 @@ export class SandboxEngine implements ChainEngine {
     }
 
     const idx = col.nextItemIndex;
-    const itemAddr = deterministicAddress(`ton-anvil-nft-item:${colRaw}:${idx}`);
-    const dataCell = beginCell()
-      .storeUint(idx, 64)
-      .storeAddress(collectionAddress)
-      .storeAddress(owner)
-      .endCell();
+    const itemCode = nftItemCode();
+    const initData = buildNftItemInitData(BigInt(idx), collectionAddress);
+    const itemAddr = contractAddress(0, { code: itemCode, data: initData });
+    const itemName = metadata?.name ?? `${col.name} #${idx}`;
+    const itemContent = beginCell().storeUint(0x01, 8).storeStringTail(itemName).endCell();
+    const dataCell = buildNftItemData({
+      index: BigInt(idx),
+      collectionAddress,
+      ownerAddress: owner,
+      content: itemContent,
+    });
     await this.blockchain.setShardAccount(
       itemAddr,
       createShardAccount({
         address: itemAddr,
-        code: beginCell().endCell(),
+        code: itemCode,
         data: dataCell,
-        balance: toNano('0.1'),
+        balance: toNano('0.2'),
       }),
     );
 
     col.nextItemIndex += 1;
+    const colSc = await this.blockchain.getContract(collectionAddress);
+    const colAcc = colSc.account.account;
+    if (colAcc && colAcc.storage.state.type === 'active' && colAcc.storage.state.state.data) {
+      const ds = colAcc.storage.state.state.data.beginParse();
+      const ownerAddress = ds.loadAddress();
+      ds.loadUint(64);
+      const content = ds.loadRef();
+      const storedItemCode = ds.loadRef();
+      await this.blockchain.setShardAccount(
+        collectionAddress,
+        createShardAccount({
+          address: collectionAddress,
+          code: colAcc.storage.state.state.code ?? nftCollectionCode(),
+          data: buildNftCollectionData({
+            ownerAddress,
+            nextItemIndex: BigInt(col.nextItemIndex),
+            content,
+            itemCode: storedItemCode,
+          }),
+          balance: colSc.balance,
+        }),
+      );
+    }
     this.indexer.registerNftCollection(col);
 
     const item: NftItemRecord = {
@@ -705,7 +947,7 @@ export class SandboxEngine implements ChainEngine {
       collectionAddress: colRaw,
       ownerAddress: owner.toRawString(),
       index: idx,
-      name: metadata?.name ?? `${col.name} #${idx}`,
+      name: itemName,
       description: metadata?.description ?? col.description,
       image: metadata?.image ?? col.image,
     };

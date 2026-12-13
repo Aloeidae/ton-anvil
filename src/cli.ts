@@ -18,6 +18,7 @@ Options:
   --mnemonic <words>    Custom 24-word seed mnemonic
   --fork <net|url>      Fork state from mainnet, testnet, or TonClient4 URL
   --fork-block <seqno>  Pin fork to a specific masterchain block seqno
+  --fork-cache <dir>    Cache forked account states on disk to avoid upstream rate limits
   --upstream <url>      Companion mode: proxy chain execution to acton simulator / Toncenter URL
   --auto-approve        Automatically approve TonConnect sendTransaction/signData requests
   --load <file>         Restore chain state from exported snapshot JSON file
@@ -71,6 +72,9 @@ function parseArgs(argv: string[]): TonAnvilOptions & { help?: boolean } {
         break;
       case '--fork-block':
         opts.forkBlock = Number(next());
+        break;
+      case '--fork-cache':
+        opts.forkCacheDir = next();
         break;
       case '--upstream':
         opts.upstream = next();

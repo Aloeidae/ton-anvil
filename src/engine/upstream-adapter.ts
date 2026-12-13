@@ -1,4 +1,10 @@
-import { Address, Cell, type TupleItem } from '@ton/core';
+import { Address, Cell, loadMessage, type TupleItem } from '@ton/core';
+import {
+  jettonMinterCode,
+  jettonWalletCode,
+  nftCollectionCode,
+  nftItemCode,
+} from '../contracts/compiled.js';
 import { buildSignedExternalTransfer, deriveSeededWallets } from './wallets.js';
 import type {
   AccountSnapshot,
@@ -6,6 +12,7 @@ import type {
   ChainEngine,
   EmulationOutcome,
   GetMethodExecution,
+  IndexedMessage,
   IndexedTrace,
   IndexedTransaction,
   JettonMasterRecord,
@@ -18,8 +25,102 @@ import type {
   TonAnvilOptions,
 } from '../types.js';
 
-// Companion adapter that lets ton-anvil layer TonAPI v2, Local TonConnect, and
-// Playwright E2E fixtures on top of an external Toncenter-compatible node such as acton simulator.
+interface UpstreamTxRaw {
+  utime?: number;
+  transaction_id?: { lt?: string; hash?: string };
+  fee?: string | number;
+  storage_fee?: string | number;
+  other_fee?: string | number;
+  data?: string;
+  in_msg?: {
+    source?: string;
+    destination?: string;
+    value?: string;
+    fwd_fee?: string;
+    ihr_fee?: string;
+    created_lt?: string;
+    message?: string;
+    msg_data?: { body?: string };
+  };
+  out_msgs?: Array<{
+    source?: string;
+    destination?: string;
+    value?: string;
+    fwd_fee?: string;
+    ihr_fee?: string;
+    created_lt?: string;
+    message?: string;
+    msg_data?: { body?: string };
+  }>;
+}
+
+function normalizeHashHex(raw?: string): string {
+  if (!raw) return '0'.repeat(64);
+  if (/^[0-9a-fA-F]{64}$/.test(raw)) return raw.toLowerCase();
+  try {
+    return Buffer.from(raw, 'base64').toString('hex');
+  } catch {
+    return '0'.repeat(64);
+  }
+}
+
+function mapUpstreamMsg(
+  msg: NonNullable<UpstreamTxRaw['in_msg']>,
+  isInbound: boolean,
+): IndexedMessage {
+  let srcRaw: string | null = null;
+  let dstRaw: string | null = null;
+  if (msg.source) {
+    try {
+      srcRaw = Address.parse(msg.source).toRawString();
+    } catch {
+      srcRaw = msg.source;
+    }
+  }
+  if (msg.destination) {
+    try {
+      dstRaw = Address.parse(msg.destination).toRawString();
+    } catch {
+      dstRaw = msg.destination;
+    }
+  }
+  const bodyBoc = msg.msg_data?.body ?? '';
+  let hash = '0'.repeat(64);
+  let opcode: number | null = null;
+  if (bodyBoc) {
+    try {
+      const c = Cell.fromBase64(bodyBoc);
+      hash = c.hash().toString('hex');
+      const s = c.beginParse();
+      if (s.remainingBits >= 32) opcode = s.loadUint(32);
+    } catch {
+      // Non-BoC body.
+    }
+  }
+
+  return {
+    hash,
+    msgType: isInbound && !srcRaw ? 'ext_in_msg' : 'int_msg',
+    source: srcRaw,
+    destination: dstRaw,
+    value: BigInt(msg.value ?? '0'),
+    fwdFee: BigInt(msg.fwd_fee ?? '0'),
+    ihrFee: BigInt(msg.ihr_fee ?? '0'),
+    importFee: 0n,
+    createdLt: BigInt(msg.created_lt ?? '0'),
+    createdAt: 0,
+    ihrDisabled: true,
+    bounce: Boolean(srcRaw && dstRaw),
+    bounced: false,
+    opcode,
+    comment: msg.message || null,
+    bodyBoc,
+    initBoc: null,
+  };
+}
+
+// Companion adapter layering TonAPI v2, Local TonConnect, and Playwright E2E fixtures
+// on top of an external Toncenter-compatible node such as acton simulator.
 export class UpstreamAdapter implements ChainEngine {
   readonly mode = 'upstream' as const;
   readonly globalId: number;
@@ -28,8 +129,19 @@ export class UpstreamAdapter implements ChainEngine {
   private readonly upstreamBase: string;
   private wallets: SeededWallet[] = [];
   private listeners = new Set<(trace: IndexedTrace) => void>();
+  private transactions: IndexedTransaction[] = [];
+  private txByHash = new Map<string, IndexedTransaction>();
+  private traces: IndexedTrace[] = [];
+  private traceById = new Map<string, IndexedTrace>();
   private seqno = 1;
   private timeOffset = 0;
+
+  private readonly knownCodeHashes = new Map<string, { iface: string; methods: string[] }>([
+    [jettonMinterCode().hash().toString('hex'), { iface: 'jetton_master', methods: ['get_jetton_data', 'get_wallet_address'] }],
+    [jettonWalletCode().hash().toString('hex'), { iface: 'jetton_wallet', methods: ['get_wallet_data'] }],
+    [nftCollectionCode().hash().toString('hex'), { iface: 'nft_collection', methods: ['get_collection_data', 'get_nft_address_by_index'] }],
+    [nftItemCode().hash().toString('hex'), { iface: 'nft_item', methods: ['get_nft_data'] }],
+  ]);
 
   private constructor(upstreamUrl: string, globalId: number) {
     this.upstreamBase = upstreamUrl.replace(/\/+$/, '');
@@ -94,9 +206,40 @@ export class UpstreamAdapter implements ChainEngine {
     if (info.state === 'active') status = 'active';
     else if (info.state === 'frozen') status = 'frozen';
 
-    const lastHash = info.last_transaction_id?.hash
-      ? Buffer.from(info.last_transaction_id.hash, 'base64').toString('hex')
-      : '0'.repeat(64);
+    const lastHash = normalizeHashHex(info.last_transaction_id?.hash);
+    const seeded = this.wallets.find((w) => w.rawAddress === raw);
+    const interfaces: string[] = [];
+    const getMethods: string[] = [];
+
+    if (seeded) {
+      interfaces.push(seeded.version === 'v5r1' ? 'wallet_v5r1' : 'wallet_v4r2');
+      getMethods.push('seqno', 'get_public_key');
+    }
+
+    if (info.code) {
+      try {
+        const codeHash = Cell.fromBase64(info.code).hash().toString('hex');
+        const known = this.knownCodeHashes.get(codeHash);
+        if (known) {
+          interfaces.push(known.iface);
+          getMethods.push(...known.methods);
+        }
+      } catch {
+        // Ignore malformed code BoC from upstream.
+      }
+    }
+
+    if (status === 'active' && interfaces.length === 0) {
+      try {
+        const seqProbe = await this.runGetMethod(address, 'seqno');
+        if (seqProbe.success) {
+          interfaces.push('wallet');
+          getMethods.push('seqno');
+        }
+      } catch {
+        // Optional probe.
+      }
+    }
 
     return {
       address: raw,
@@ -112,29 +255,26 @@ export class UpstreamAdapter implements ChainEngine {
       storageUsedBits: 0,
       storageLastPaid: 0,
       duePayment: 0n,
-      interfaces: [],
-      getMethods: [],
-      isWallet: this.wallets.some((w) => w.rawAddress === raw),
+      interfaces,
+      getMethods,
+      isWallet: Boolean(seeded) || interfaces.includes('wallet'),
+      ...(seeded ? { name: `Anvil Wallet #${seeded.index}` } : {}),
     };
   }
 
-  async sendExternalMessage(boc: Buffer): Promise<SendMessageOutcome> {
-    const cell = Cell.fromBoc(boc)[0];
-    const hash = cell.hash().toString('hex');
-    const hashBase64 = Buffer.from(hash, 'hex').toString('base64');
-    await this.rpcCall('sendBoc', { boc: boc.toString('base64') });
-    this.seqno += 1;
-
-    const trace: IndexedTrace = {
-      traceId: hash,
-      rootHash: hash,
-      utime: this.getNow(),
-      lt: BigInt(this.seqno) * 1_000_000n,
-      emulated: false,
-      transactions: [],
-      actions: [],
-      accountsInvolved: [],
-    };
+  private recordTrace(trace: IndexedTrace): void {
+    this.traces.unshift(trace);
+    this.traceById.set(trace.traceId, trace);
+    for (const tx of trace.transactions) {
+      if (!this.txByHash.has(tx.hash)) {
+        this.transactions.unshift(tx);
+        this.txByHash.set(tx.hash, tx);
+      }
+    }
+    if (this.traces.length > 500) {
+      const removed = this.traces.pop();
+      if (removed) this.traceById.delete(removed.traceId);
+    }
     for (const l of this.listeners) {
       try {
         l(trace);
@@ -142,12 +282,133 @@ export class UpstreamAdapter implements ChainEngine {
         // Ignore subscriber error.
       }
     }
+  }
+
+  async sendExternalMessage(boc: Buffer): Promise<SendMessageOutcome> {
+    const cell = Cell.fromBoc(boc)[0];
+    const hash = cell.hash().toString('hex');
+    const hashBase64 = Buffer.from(hash, 'hex').toString('base64');
+
+    let destRaw: string | null = null;
+    try {
+      const parsed = loadMessage(cell.beginParse());
+      if (parsed.info.type === 'external-in' || parsed.info.type === 'internal') {
+        destRaw = parsed.info.dest.toRawString();
+      }
+    } catch {
+      // Unparsed external message.
+    }
+
+    await this.rpcCall('sendBoc', { boc: boc.toString('base64') });
+    this.seqno += 1;
+
+    const syncedTxs: IndexedTransaction[] = [];
+    const accountsSet = new Set<string>();
+    if (destRaw) {
+      accountsSet.add(destRaw);
+      try {
+        const rawTxs = await this.rpcCall<UpstreamTxRaw[]>('getTransactions', {
+          address: destRaw,
+          limit: 3,
+        });
+        const latest = rawTxs?.[0];
+        if (latest) {
+          const txHash = normalizeHashHex(latest.transaction_id?.hash);
+          const lt = BigInt(latest.transaction_id?.lt ?? String(this.seqno * 1_000_000));
+          const inMsg = latest.in_msg ? mapUpstreamMsg(latest.in_msg, true) : null;
+          const outMsgs = (latest.out_msgs ?? []).map((m) => mapUpstreamMsg(m, false));
+          for (const om of outMsgs) {
+            if (om.destination) accountsSet.add(om.destination);
+          }
+          const totalFees = BigInt(String(latest.fee ?? '0'));
+          syncedTxs.push({
+            hash: txHash,
+            hashBase64: Buffer.from(txHash, 'hex').toString('base64'),
+            lt,
+            utime: latest.utime ?? this.getNow(),
+            account: destRaw,
+            origStatus: 'active',
+            endStatus: 'active',
+            endBalance: 0n,
+            totalFees,
+            storageFee: BigInt(String(latest.storage_fee ?? '0')),
+            computeFee: BigInt(String(latest.other_fee ?? '0')),
+            actionFee: 0n,
+            computeExitCode: 0,
+            actionResultCode: 0,
+            success: true,
+            aborted: false,
+            destroyed: false,
+            inMsg,
+            outMsgs,
+            rawBoc: latest.data ?? '',
+            traceId: txHash,
+            parentHash: null,
+            childrenHashes: [],
+            blockSeqno: this.seqno,
+          });
+        }
+      } catch {
+        // Upstream node may not index transactions immediately.
+      }
+    }
+
+    const rootTx = syncedTxs[0];
+    const traceId = rootTx?.hash ?? hash;
+    const trace: IndexedTrace = {
+      traceId,
+      rootHash: traceId,
+      utime: rootTx?.utime ?? this.getNow(),
+      lt: rootTx?.lt ?? BigInt(this.seqno) * 1_000_000n,
+      emulated: false,
+      transactions: syncedTxs,
+      actions: [],
+      accountsInvolved: Array.from(accountsSet),
+    };
+    this.recordTrace(trace);
     return { hash, hashBase64, trace };
   }
 
   async emulateExternalMessage(boc: Buffer): Promise<EmulationOutcome> {
     const cell = Cell.fromBoc(boc)[0];
     const hash = cell.hash().toString('hex');
+    let totalFees = 0n;
+    const balanceDeltas: Record<string, bigint> = {};
+    const accountsInvolved: string[] = [];
+
+    try {
+      const parsed = loadMessage(cell.beginParse());
+      if (parsed.info.type === 'external-in' || parsed.info.type === 'internal') {
+        const destRaw = parsed.info.dest.toRawString();
+        accountsInvolved.push(destRaw);
+        const est = await this.rpcCall<{
+          source_fees?: {
+            in_fwd_fee?: number | string;
+            storage_fee?: number | string;
+            gas_fee?: number | string;
+            fwd_fee?: number | string;
+          };
+        }>('estimateFee', {
+          address: destRaw,
+          body: parsed.body.toBoc().toString('base64'),
+          init_code: parsed.init?.code ? parsed.init.code.toBoc().toString('base64') : '',
+          init_data: parsed.init?.data ? parsed.init.data.toBoc().toString('base64') : '',
+          ignore_chksig: true,
+        });
+        if (est?.source_fees) {
+          const f = est.source_fees;
+          totalFees =
+            BigInt(f.in_fwd_fee ?? 0) +
+            BigInt(f.storage_fee ?? 0) +
+            BigInt(f.gas_fee ?? 0) +
+            BigInt(f.fwd_fee ?? 0);
+          balanceDeltas[destRaw] = -totalFees;
+        }
+      }
+    } catch {
+      // Upstream simulator may not expose estimateFee; keep zero-fee fallback.
+    }
+
     return {
       trace: {
         traceId: hash,
@@ -157,10 +418,10 @@ export class UpstreamAdapter implements ChainEngine {
         emulated: true,
         transactions: [],
         actions: [],
-        accountsInvolved: [],
+        accountsInvolved,
       },
-      balanceDeltas: {},
-      totalFees: 0n,
+      balanceDeltas,
+      totalFees,
       success: true,
     };
   }
@@ -191,8 +452,11 @@ export class UpstreamAdapter implements ChainEngine {
       if (kind === 'num') {
         return { type: 'int', value: BigInt(String(val)) };
       }
-      if (kind === 'cell' && typeof val === 'object' && val !== null && 'bytes' in val) {
-        return { type: 'cell', cell: Cell.fromBase64(String((val as { bytes: string }).bytes)) };
+      if ((kind === 'cell' || kind === 'slice') && typeof val === 'object' && val !== null && 'bytes' in val) {
+        return {
+          type: kind === 'slice' ? 'slice' : 'cell',
+          cell: Cell.fromBase64(String((val as { bytes: string }).bytes)),
+        };
       }
       return { type: 'null' };
     });
@@ -289,20 +553,33 @@ export class UpstreamAdapter implements ChainEngine {
     throw new Error('mintMockNft() is only available in local sandbox mode');
   }
 
-  getTransactions(): IndexedTransaction[] {
-    return [];
+  getTransactions(filter?: { address?: string; limit?: number; beforeLt?: bigint }): IndexedTransaction[] {
+    let list = this.transactions;
+    if (filter?.address) {
+      list = list.filter((t) => t.account === filter.address);
+    }
+    if (filter?.beforeLt !== undefined) {
+      list = list.filter((t) => t.lt < filter.beforeLt!);
+    }
+    const limit = filter?.limit ?? 50;
+    return list.slice(0, limit);
   }
 
-  getTransactionByHash(): IndexedTransaction | null {
-    return null;
+  getTransactionByHash(hash: string): IndexedTransaction | null {
+    return this.txByHash.get(hash) ?? null;
   }
 
-  getTraces(): IndexedTrace[] {
-    return [];
+  getTraces(filter?: { address?: string; limit?: number }): IndexedTrace[] {
+    let list = this.traces;
+    if (filter?.address) {
+      list = list.filter((t) => t.accountsInvolved.includes(filter.address!));
+    }
+    const limit = filter?.limit ?? 50;
+    return list.slice(0, limit);
   }
 
-  getTraceById(): IndexedTrace | null {
-    return null;
+  getTraceById(traceId: string): IndexedTrace | null {
+    return this.traceById.get(traceId) ?? null;
   }
 
   getJettonMaster(): JettonMasterRecord | null {

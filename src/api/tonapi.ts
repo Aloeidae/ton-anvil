@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { Address, Cell, type TupleItem } from '@ton/core';
+import { Address, beginCell, Cell, type TupleItem } from '@ton/core';
 import type {
   AccountSnapshot,
   ChainEngine,
@@ -93,12 +93,7 @@ function parseTonApiGetArgs(args: string[]): TupleItem[] {
     }
     try {
       const addr = Address.parse(trimmed);
-      const c = Cell.fromBase64(
-        // Encode address as slice for standard get_wallet_address(owner) calls.
-        Buffer.from([]).toString('base64'),
-      );
-      void c;
-      void addr;
+      return { type: 'slice', cell: beginCell().storeAddress(addr).endCell() };
     } catch {
       // Not an address.
     }

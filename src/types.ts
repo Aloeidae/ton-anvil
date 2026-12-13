@@ -244,6 +244,7 @@ export interface TonAnvilOptions {
   mnemonic?: string;
   fork?: 'mainnet' | 'testnet' | string;
   forkBlock?: number;
+  forkCacheDir?: string;
   upstream?: string;
   autoApprove?: boolean;
   loadSnapshotPath?: string;
