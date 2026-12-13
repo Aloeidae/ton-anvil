@@ -103,6 +103,20 @@ export interface IndexedAction {
   simpleDescription: string;
 }
 
+export interface TraceBalanceDiff {
+  account: string;
+  friendlyAddress: string;
+  deltaNanoton: string;
+}
+
+export interface DeployedContractRecord {
+  rawAddress: string;
+  friendlyAddress: string;
+  label?: string;
+  deployedAt: number;
+  codeHash?: string;
+}
+
 export interface IndexedTrace {
   traceId: string;
   rootHash: string;
@@ -112,6 +126,7 @@ export interface IndexedTrace {
   transactions: IndexedTransaction[];
   actions: IndexedAction[];
   accountsInvolved: string[];
+  balanceDiffs?: TraceBalanceDiff[];
 }
 
 export interface JettonMasterRecord {
@@ -207,6 +222,9 @@ export interface ChainEngine {
   setTime(unixSeconds: number): number;
   setNextFault(rule: NextFaultRule | null): NextFaultRule | null;
   getNextFault(): NextFaultRule | null;
+  setBlockTime(ms: number): number;
+  getBlockTime(): number;
+  getDeployedContracts(): DeployedContractRecord[];
   snapshot(): string;
   revert(snapshotId: string): Promise<boolean>;
   reset(): Promise<void>;
@@ -256,6 +274,7 @@ export interface TonAnvilOptions {
   forkCacheDir?: string;
   upstream?: string;
   autoApprove?: boolean;
+  blockTimeMs?: number;
   loadSnapshotPath?: string;
   quiet?: boolean;
 }

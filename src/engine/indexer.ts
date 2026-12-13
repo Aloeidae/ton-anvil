@@ -2,6 +2,7 @@ import { Address, beginCell, Cell, storeTransaction } from '@ton/core';
 import type { BlockchainTransaction } from '@ton/sandbox';
 import type {
   AccountStatus,
+  DeployedContractRecord,
   IndexedAction,
   IndexedMessage,
   IndexedTrace,
@@ -132,6 +133,7 @@ export interface IndexerSnapshotState {
   jettonWallets: JettonWalletRecord[];
   nftCollections: NftCollectionRecord[];
   nftItems: NftItemRecord[];
+  deployedContracts: DeployedContractRecord[];
   seqno: number;
 }
 
@@ -144,6 +146,7 @@ export class ChainIndexer {
   private jettonWallets = new Map<string, JettonWalletRecord>();
   private nftCollections = new Map<string, NftCollectionRecord>();
   private nftItems = new Map<string, NftItemRecord>();
+  private deployedContracts = new Map<string, DeployedContractRecord>();
   private listeners = new Set<(trace: IndexedTrace) => void>();
   private seqno = 1;
 
@@ -172,6 +175,20 @@ export class ChainIndexer {
 
   upsertNftItem(item: NftItemRecord): void {
     this.nftItems.set(item.address, { ...item });
+  }
+
+  registerDeployedContract(rec: DeployedContractRecord): void {
+    const prev = this.deployedContracts.get(rec.rawAddress);
+    this.deployedContracts.set(rec.rawAddress, {
+      ...prev,
+      ...rec,
+      label: rec.label ?? prev?.label,
+      codeHash: rec.codeHash ?? prev?.codeHash,
+    });
+  }
+
+  getDeployedContracts(): DeployedContractRecord[] {
+    return Array.from(this.deployedContracts.values()).reverse();
   }
 
   getJettonMaster(address: string): JettonMasterRecord | null {
@@ -518,6 +535,7 @@ export class ChainIndexer {
       jettonWallets: Array.from(this.jettonWallets.values()).map((j) => ({ ...j })),
       nftCollections: Array.from(this.nftCollections.values()).map((c) => ({ ...c })),
       nftItems: Array.from(this.nftItems.values()).map((n) => ({ ...n })),
+      deployedContracts: Array.from(this.deployedContracts.values()).map((c) => ({ ...c })),
       seqno: this.seqno,
     };
   }
@@ -538,6 +556,9 @@ export class ChainIndexer {
     this.jettonWallets = new Map(state.jettonWallets.map((j) => [j.walletAddress, { ...j }]));
     this.nftCollections = new Map(state.nftCollections.map((c) => [c.address, { ...c }]));
     this.nftItems = new Map(state.nftItems.map((n) => [n.address, { ...n }]));
+    this.deployedContracts = new Map(
+      (state.deployedContracts ?? []).map((c) => [c.rawAddress, { ...c }]),
+    );
     this.seqno = state.seqno;
   }
 
@@ -550,6 +571,7 @@ export class ChainIndexer {
     this.jettonWallets.clear();
     this.nftCollections.clear();
     this.nftItems.clear();
+    this.deployedContracts.clear();
     this.seqno = 1;
   }
 }

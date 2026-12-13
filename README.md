@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/logo.svg" alt="ton-anvil" width="64" height="64" />
+</p>
+
 # ton-anvil
 
 [![CI](https://github.com/Aloeidae/ton-anvil/actions/workflows/ci.yml/badge.svg)](https://github.com/Aloeidae/ton-anvil/actions/workflows/ci.yml)
@@ -23,7 +27,7 @@ npm test
 npx ton-anvil --auto-approve
 ```
 
-Open `http://127.0.0.1:8081/` for the Workbench UI (seeded accounts, faucet, pending TonConnect approval queue with live TVM emulation previews, trace viewer, time travel, and snapshots).
+Open `http://127.0.0.1:8081/` for the Workbench UI (light/dark theme, seeded accounts, live SSE updates, Contract Inspector & getter runner, trace viewer with decoded exit codes and balance diffs, latency simulation, time travel, and snapshots).
 
 Point your existing SDKs straight at `ton-anvil`:
 

@@ -1,9 +1,66 @@
-import { Address, Cell, toNano } from '@ton/core';
+import { Address, beginCell, Cell, toNano, type TupleItem } from '@ton/core';
+import { decodeExitCode } from '../engine/exit-codes.js';
 import {
   generateTelegramInitData,
   type LocalTonConnectBridge,
 } from '../tonconnect/bridge.js';
 import type { ChainEngine, NextFaultRule } from '../types.js';
+
+function parseGetterArg(raw: unknown): TupleItem {
+  const s = String(raw ?? '').trim();
+  if (/^-?\d+$/.test(s) || /^0x[0-9a-fA-F]+$/.test(s)) {
+    return { type: 'int', value: BigInt(s) };
+  }
+  try {
+    const addr = Address.parse(s);
+    return { type: 'slice', cell: beginCell().storeAddress(addr).endCell() };
+  } catch {
+    // Fall back to base64 BoC or UTF-8 string slice.
+  }
+  try {
+    if (/^[A-Za-z0-9+/=]{8,}$/.test(s)) {
+      return { type: 'cell', cell: Cell.fromBase64(s) };
+    }
+  } catch {
+    // Plain text slice below.
+  }
+  return { type: 'slice', cell: beginCell().storeStringTail(s).endCell() };
+}
+
+function formatTupleItem(item: TupleItem, testOnly: boolean): unknown {
+  switch (item.type) {
+    case 'int':
+      return { type: 'int', value: item.value.toString(), hex: '0x' + item.value.toString(16) };
+    case 'null':
+      return { type: 'null', value: null };
+    case 'nan':
+      return { type: 'nan', value: 'NaN' };
+    case 'cell':
+    case 'slice':
+    case 'builder': {
+      const boc = item.cell.toBoc().toString('base64');
+      let decoded: string | undefined;
+      try {
+        const s = item.cell.beginParse();
+        if (s.remainingBits === 267 && s.remainingRefs === 0) {
+          const addr = s.loadAddress();
+          if (addr) decoded = addr.toString({ testOnly, bounceable: true });
+        } else if (s.remainingBits >= 8 && s.remainingBits % 8 === 0 && s.remainingRefs === 0) {
+          const buf = s.loadBuffer(s.remainingBits / 8);
+          const str = buf.toString('utf8');
+          if (/^[\x20-\x7e]+$/.test(str)) decoded = str;
+        }
+      } catch {
+        // Keep raw BoC only.
+      }
+      return { type: item.type, boc, ...(decoded ? { decoded } : {}) };
+    }
+    case 'tuple':
+      return { type: 'tuple', items: item.items.map((x) => formatTupleItem(x, testOnly)) };
+    default:
+      return { type: 'unknown' };
+  }
+}
 
 function jsonSafe(val: unknown): unknown {
   return JSON.parse(
@@ -99,6 +156,55 @@ export async function handleDevMethod(
 
     case 'anvil_getNextFault': {
       return { nextFault: engine.getNextFault() };
+    }
+
+    case 'anvil_setBlockTime': {
+      const ms = engine.setBlockTime(Number(params.ms ?? 0));
+      return { blockTimeMs: ms };
+    }
+
+    case 'anvil_getBlockTime': {
+      return { blockTimeMs: engine.getBlockTime() };
+    }
+
+    case 'anvil_listContracts': {
+      const records = engine.getDeployedContracts();
+      const detailed = await Promise.all(
+        records.map(async (c) => {
+          const acc = await engine.getAccount(Address.parse(c.rawAddress));
+          return {
+            rawAddress: c.rawAddress,
+            friendlyAddress: c.friendlyAddress,
+            label: c.label ?? acc.name ?? (acc.interfaces[0] || 'Contract'),
+            deployedAt: c.deployedAt,
+            balance: acc.balance.toString(),
+            status: acc.status,
+            codeHash: c.codeHash ?? (acc.codeBoc ? Cell.fromBase64(acc.codeBoc).hash().toString('hex') : null),
+            interfaces: acc.interfaces,
+            getMethods: acc.getMethods,
+          };
+        }),
+      );
+      return detailed;
+    }
+
+    case 'anvil_runGetMethod': {
+      const addr = Address.parse(String(params.address ?? ''));
+      const getterName = String(params.method ?? '').trim();
+      if (!getterName) {
+        throw new Error('Missing getter method name');
+      }
+      const rawArgs = Array.isArray(params.args) ? params.args : [];
+      const stackArgs = rawArgs.map(parseGetterArg);
+      const res = await engine.runGetMethod(addr, getterName, stackArgs);
+      const testOnly = engine.globalId === -3;
+      return {
+        success: res.success,
+        exitCode: res.exitCode,
+        exitCodeLabel: decodeExitCode(res.exitCode),
+        gasUsed: res.gasUsed,
+        stack: res.stack.map((item) => formatTupleItem(item, testOnly)),
+      };
     }
 
     case 'anvil_snapshot':
@@ -230,17 +336,43 @@ export async function handleDevMethod(
           };
         }),
       );
+      const deployedRecords = engine.getDeployedContracts();
+      const contracts = await Promise.all(
+        deployedRecords.map(async (c) => {
+          const acc = await engine.getAccount(Address.parse(c.rawAddress));
+          return {
+            rawAddress: c.rawAddress,
+            friendlyAddress: c.friendlyAddress,
+            label: c.label ?? acc.name ?? (acc.interfaces[0] || 'Contract'),
+            deployedAt: c.deployedAt,
+            balance: acc.balance.toString(),
+            status: acc.status,
+            codeHash: c.codeHash ?? (acc.codeBoc ? Cell.fromBase64(acc.codeBoc).hash().toString('hex') : null),
+            interfaces: acc.interfaces,
+            getMethods: acc.getMethods,
+          };
+        }),
+      );
+      const traces = engine.getTraces({ limit: 30 }).map((tr) => ({
+        ...tr,
+        transactions: tr.transactions.map((tx) => ({
+          ...tx,
+          exitCodeLabel: decodeExitCode(tx.computeExitCode),
+        })),
+      }));
       return jsonSafe({
         mode: engine.mode,
         network: engine.network,
         globalId: engine.globalId,
         now: engine.getNow(),
         seqno: engine.getSeqno(),
+        blockTimeMs: engine.getBlockTime(),
         autoApprove: bridge.isAutoApprove(),
         accounts,
+        contracts,
         pendingRequests: bridge.listPendingRequests(),
         sessions: bridge.listSessions(),
-        traces: engine.getTraces({ limit: 30 }),
+        traces,
         jettons: engine.getJettonMasters(),
         nextFault: engine.getNextFault(),
       });

@@ -173,18 +173,61 @@ describe('P0/P1: Fault injection, browser bridge VM E2E, and Workbench UI', () =
       assert.ok(html.includes('Deploy &amp; Mint Test NFT'));
       assert.ok(html.includes('Fault: Next Bounce'));
       assert.ok(html.includes('toggleTheme()'));
+      assert.ok(html.includes('runContractGetter()'));
+      assert.ok(html.includes('setBlockTime(3000)'));
       for (const m of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
         new Function(m[1]);
       }
+
+      // Verify block-time latency control, deployed contract tracking, getter runner, and trace balance diffs.
+      const btRes = await fetch(`${anvil.url}/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'bt', jsonrpc: '2.0', method: 'anvil_setBlockTime', params: { ms: 60 } }),
+      });
+      const btJson = (await btRes.json()) as { result: { blockTimeMs: number } };
+      assert.equal(btJson.result.blockTimeMs, 60);
+
+      const t0 = Date.now();
+      await anvil.server.engine.sendFromWallet(0, [
+        { to: anvil.wallets[1].address, value: toNano('2') },
+      ]);
+      assert.ok(Date.now() - t0 >= 45, 'Expected block-time delay to slow transaction execution');
+
+      const col = await anvil.server.engine.deployMockNftCollection({ name: 'Inspector Test' });
+      const getterRes = await fetch(`${anvil.url}/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'g',
+          jsonrpc: '2.0',
+          method: 'anvil_runGetMethod',
+          params: { address: col.address, method: 'get_collection_data', args: [] },
+        }),
+      });
+      const getterJson = (await getterRes.json()) as { result: { success: boolean; stack: unknown[] } };
+      assert.equal(getterJson.result.success, true);
+      assert.ok(getterJson.result.stack.length >= 2);
 
       const summaryRes = await fetch(`${anvil.url}/rpc`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: 's', jsonrpc: '2.0', method: 'anvil_stateSummary', params: {} }),
       });
-      const summary = (await summaryRes.json()) as { result: { nextFault: unknown; accounts: unknown[] } };
+      const summary = (await summaryRes.json()) as {
+        result: {
+          nextFault: unknown;
+          blockTimeMs: number;
+          accounts: unknown[];
+          contracts: Array<{ rawAddress: string }>;
+          traces: Array<{ balanceDiffs?: Array<{ deltaNanoton: string }> }>;
+        };
+      };
       assert.equal(summary.result.nextFault, null);
+      assert.equal(summary.result.blockTimeMs, 60);
       assert.equal(summary.result.accounts.length, 2);
+      assert.ok(summary.result.contracts.some((c) => c.rawAddress === col.address));
+      assert.ok((summary.result.traces[0]?.balanceDiffs?.length ?? 0) >= 2);
     } finally {
       await anvil.stop();
     }

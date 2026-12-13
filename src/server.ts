@@ -44,6 +44,9 @@ export class TonAnvilServer {
   readonly host: string;
   private server: Server;
   private boundPort: number;
+  private devSseClients = new Set<ServerResponse>();
+  private unsubEngine: () => void;
+  private unsubBridge: () => void;
 
   private constructor(engine: ChainEngine, bridge: LocalTonConnectBridge, host: string) {
     this.engine = engine;
@@ -53,6 +56,22 @@ export class TonAnvilServer {
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
+    this.unsubEngine = this.engine.subscribe((trace) => {
+      this.broadcastDevEvent({ kind: 'trace', traceId: trace.traceId });
+    });
+    this.unsubBridge = this.bridge.onChange(() => {
+      this.broadcastDevEvent({ kind: 'bridge' });
+    });
+  }
+
+  private broadcastDevEvent(payload: Record<string, unknown>): void {
+    if (this.devSseClients.size === 0) return;
+    const msg = `event: state\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of this.devSseClients) {
+      if (!res.writableEnded) {
+        res.write(msg);
+      }
+    }
   }
 
   static async start(opts: TonAnvilOptions = {}): Promise<TonAnvilServer> {
@@ -113,6 +132,12 @@ export class TonAnvilServer {
   }
 
   async stop(): Promise<void> {
+    this.unsubEngine();
+    this.unsubBridge();
+    for (const res of this.devSseClients) {
+      if (!res.writableEnded) res.end();
+    }
+    this.devSseClients.clear();
     await new Promise<void>((resolve) => {
       this.server.close(() => resolve());
     });
@@ -231,12 +256,35 @@ export class TonAnvilServer {
         return;
       }
 
+      if (method === 'GET' && pathname === '/_dev/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+          'Access-Control-Allow-Origin': '*',
+        });
+        res.write('event: connected\ndata: {"ok":true}\n\n');
+        this.devSseClients.add(res);
+        const hb = setInterval(() => {
+          if (!res.writableEnded) res.write('event: heartbeat\ndata: {}\n\n');
+        }, 15_000);
+        hb.unref();
+        req.on('close', () => {
+          clearInterval(hb);
+          this.devSseClients.delete(res);
+        });
+        return;
+      }
+
       // Dev Control JSON-RPC (/rpc) and REST (/_dev/<method>)
       if (method === 'POST' && pathname === '/rpc') {
         const body = await readBodyJson(req);
         const rpcMethod = String(body.method ?? '');
         const rpcParams = (body.params as Record<string, unknown> | undefined) ?? {};
         const result = await handleDevMethod(this.engine, this.bridge, rpcMethod, rpcParams);
+        if (rpcMethod !== 'anvil_stateSummary' && rpcMethod !== 'anvil_accounts' && rpcMethod !== 'anvil_pendingRequests' && rpcMethod !== 'anvil_listContracts' && rpcMethod !== 'anvil_runGetMethod' && rpcMethod !== 'anvil_getBlockTime' && rpcMethod !== 'anvil_getNextFault') {
+          this.broadcastDevEvent({ kind: 'rpc', method: rpcMethod });
+        }
         sendJson(res, 200, {
           ok: true,
           jsonrpc: '2.0',

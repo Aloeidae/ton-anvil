@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-label="ton-anvil logo">
+  <rect width="64" height="64" rx="14" fill="#f6f7f9"/>
+  <path d="M19 17 H55 V25 C45 26 40 31 40 38 C40 42 42 46 46 48 V52 H39 L36 49 H28 L25 52 H18 V48 C22 46 25 43 25 39 C25 35 23 32 19 30.5 L15 29 L6 22 V20 H19 Z" fill="#111318"/>
+  <polygon points="32,24 27,24 24,29 32,41" fill="#ffffff"/>
+  <polygon points="32,24 37,24 40,29 32,41" fill="#0088ee"/>
+</svg>

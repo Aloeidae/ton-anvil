@@ -137,14 +137,33 @@ export class LocalTonConnectBridge {
   private autoApprove: boolean;
   private nextRule: 'approve' | 'reject' | null = null;
   private nextRejectReason = 'User rejected the transaction';
+  private changeListeners = new Set<() => void>();
 
   constructor(engine: ChainEngine, opts?: { autoApprove?: boolean }) {
     this.engine = engine;
     this.autoApprove = opts?.autoApprove ?? false;
   }
 
+  onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private emitChange(): void {
+    for (const fn of this.changeListeners) {
+      try {
+        fn();
+      } catch {
+        // Isolate listener errors.
+      }
+    }
+  }
+
   setAutoApprove(enabled: boolean): void {
     this.autoApprove = enabled;
+    this.emitChange();
   }
 
   isAutoApprove(): boolean {
@@ -157,6 +176,7 @@ export class LocalTonConnectBridge {
       throw new Error(`Invalid wallet index: ${index}`);
     }
     this.activeWalletIndex = index;
+    this.emitChange();
     return wallets[index];
   }
 
@@ -634,17 +654,20 @@ export class LocalTonConnectBridge {
         req: record,
         onApprove: async (overrideIdx) => {
           this.pending.delete(reqId);
+          this.emitChange();
           const out = await executeApprove(overrideIdx);
           resolve(out);
           return out;
         },
         onReject: async (reason) => {
           this.pending.delete(reqId);
+          this.emitChange();
           const out = await executeReject(reason);
           resolve(out);
           return out;
         },
       });
+      this.emitChange();
     });
   }
 
@@ -716,17 +739,20 @@ export class LocalTonConnectBridge {
         req: record,
         onApprove: async (overrideIdx) => {
           this.pending.delete(reqId);
+          this.emitChange();
           const out = await executeApprove(overrideIdx);
           resolve(out);
           return out;
         },
         onReject: async (reason) => {
           this.pending.delete(reqId);
+          this.emitChange();
           const out = await executeReject(reason);
           resolve(out);
           return out;
         },
       });
+      this.emitChange();
     });
   }
 

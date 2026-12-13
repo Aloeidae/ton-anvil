@@ -38,6 +38,7 @@ import type {
   AccountSnapshot,
   AccountStatus,
   ChainEngine,
+  DeployedContractRecord,
   EmulationOutcome,
   GetMethodExecution,
   IndexedTrace,
@@ -51,6 +52,7 @@ import type {
   SeededWallet,
   SendMessageOutcome,
   TonAnvilOptions,
+  TraceBalanceDiff,
   WalletVersion,
 } from '../types.js';
 
@@ -152,6 +154,7 @@ export class SandboxEngine implements ChainEngine {
   private nextSnapshotNum = 1;
   private initialSnapshot!: SavedSnapshot;
   private nextFault: NextFaultRule | null = null;
+  private blockTimeMs = 0;
 
   private readonly walletCount: number;
   private readonly initialBalance: bigint;
@@ -171,6 +174,7 @@ export class SandboxEngine implements ChainEngine {
     this.forkSpec = opts.fork;
     this.forkBlock = opts.forkBlock;
     this.forkCacheDir = opts.forkCacheDir;
+    this.blockTimeMs = Math.max(0, Math.min(Number(opts.blockTimeMs ?? 0) || 0, 15_000));
 
     if (opts.fork === 'mainnet') {
       this.network = 'mainnet';
@@ -421,14 +425,66 @@ export class SandboxEngine implements ChainEngine {
       }
     }
 
+    if (this.blockTimeMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.blockTimeMs));
+    }
+
+    // Capture pre-execution balances of destination, seeded wallets, and known contracts for exact trace diffs.
+    const preBalances = new Map<string, bigint>();
+    const preAddrs = new Set<string>();
+    if (parsed.info.type === 'external-in' || parsed.info.type === 'internal') {
+      preAddrs.add(parsed.info.dest.toRawString());
+    }
+    for (const w of this.wallets) {
+      preAddrs.add(w.rawAddress);
+    }
+    for (const c of this.indexer.getDeployedContracts()) {
+      preAddrs.add(c.rawAddress);
+    }
+    for (const rawAddr of preAddrs) {
+      const sc = await this.blockchain.getContract(Address.parse(rawAddr));
+      preBalances.set(rawAddr, sc.balance);
+    }
+
     const result = await this.blockchain.sendMessage(parsed);
 
     const trace = this.indexer.buildTrace(result.transactions, false);
     const endBalances = new Map<string, bigint>();
+    const balanceDiffs: TraceBalanceDiff[] = [];
     for (const addrStr of trace.accountsInvolved) {
-      const sc = await this.blockchain.getContract(Address.parse(addrStr));
+      const parsedAddr = Address.parse(addrStr);
+      const sc = await this.blockchain.getContract(parsedAddr);
       endBalances.set(addrStr, sc.balance);
+
+      const firstTx = trace.transactions.find((t) => t.account === addrStr);
+      const beforeBal =
+        preBalances.get(addrStr) ??
+        (firstTx && firstTx.origStatus === 'nonexist' ? 0n : sc.balance);
+      const delta = sc.balance - beforeBal;
+      if (delta !== 0n) {
+        balanceDiffs.push({
+          account: addrStr,
+          friendlyAddress: parsedAddr.toString({ testOnly: this.globalId === -3, bounceable: !this.walletByRaw.has(addrStr) }),
+          deltaNanoton: delta.toString(),
+        });
+      }
+
+      const acc = sc.account.account;
+      if (
+        !this.walletByRaw.has(addrStr) &&
+        acc &&
+        acc.storage.state.type === 'active' &&
+        acc.storage.state.state.code
+      ) {
+        this.indexer.registerDeployedContract({
+          rawAddress: addrStr,
+          friendlyAddress: parsedAddr.toString({ testOnly: this.globalId === -3, bounceable: true }),
+          deployedAt: this.getNow(),
+          codeHash: acc.storage.state.state.code.hash().toString('hex'),
+        });
+      }
     }
+    trace.balanceDiffs = balanceDiffs;
 
     this.indexer.recordTrace(trace, endBalances);
     await this.syncTokenStateFromTrace(trace);
@@ -674,6 +730,14 @@ export class SandboxEngine implements ChainEngine {
         balance: current.balance > 0n ? current.balance : toNano('1'),
       }),
     );
+    if (!this.walletByRaw.has(address.toRawString())) {
+      this.indexer.registerDeployedContract({
+        rawAddress: address.toRawString(),
+        friendlyAddress: address.toString({ testOnly: this.globalId === -3, bounceable: true }),
+        deployedAt: this.getNow(),
+        codeHash: code.hash().toString('hex'),
+      });
+    }
     return this.getAccount(address);
   }
 
@@ -695,6 +759,19 @@ export class SandboxEngine implements ChainEngine {
 
   getNextFault(): NextFaultRule | null {
     return this.nextFault ? { ...this.nextFault } : null;
+  }
+
+  setBlockTime(ms: number): number {
+    this.blockTimeMs = Math.max(0, Math.min(Math.floor(Number(ms) || 0), 15_000));
+    return this.blockTimeMs;
+  }
+
+  getBlockTime(): number {
+    return this.blockTimeMs;
+  }
+
+  getDeployedContracts(): DeployedContractRecord[] {
+    return this.indexer.getDeployedContracts();
   }
 
   snapshot(): string {
@@ -835,6 +912,13 @@ export class SandboxEngine implements ChainEngine {
       mintable: true,
     };
     this.indexer.registerJettonMaster(record);
+    this.indexer.registerDeployedContract({
+      rawAddress: addr.toRawString(),
+      friendlyAddress: addr.toString({ testOnly: this.globalId === -3, bounceable: true }),
+      label: `Jetton: ${params.symbol}`,
+      deployedAt: this.getNow(),
+      codeHash: minterCode.hash().toString('hex'),
+    });
     return record;
   }
 
@@ -966,6 +1050,13 @@ export class SandboxEngine implements ChainEngine {
       rawContentBoc: contentCell.toBoc().toString('hex'),
     };
     this.indexer.registerNftCollection(record);
+    this.indexer.registerDeployedContract({
+      rawAddress: addr.toRawString(),
+      friendlyAddress: addr.toString({ testOnly: this.globalId === -3, bounceable: true }),
+      label: `NFT Collection: ${params.name}`,
+      deployedAt: this.getNow(),
+      codeHash: colCode.hash().toString('hex'),
+    });
     return record;
   }
 

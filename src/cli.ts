@@ -21,6 +21,7 @@ Options:
   --fork-cache <dir>    Cache forked account states on disk to avoid upstream rate limits
   --upstream <url>      Companion mode: proxy chain execution to acton simulator / Toncenter URL
   --auto-approve        Automatically approve TonConnect sendTransaction/signData requests
+  --block-time <ms>     Simulate mainnet confirmation delay in milliseconds (default: 0)
   --load <file>         Restore chain state from exported snapshot JSON file
   --quiet               Suppress startup banner
   --help, -h            Show this help message
@@ -81,6 +82,9 @@ function parseArgs(argv: string[]): TonAnvilOptions & { help?: boolean } {
         break;
       case '--auto-approve':
         opts.autoApprove = true;
+        break;
+      case '--block-time':
+        opts.blockTimeMs = Number(next());
         break;
       case '--load':
         opts.loadSnapshotPath = next();

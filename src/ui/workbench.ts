@@ -1,8 +1,8 @@
 export const ANVIL_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <rect width="64" height="64" rx="12" fill="#111318"/>
-  <path d="M14 21h36l-7 11H21l-7-11z" fill="#0088ee"/>
-  <rect x="24" y="34" width="16" height="8" rx="1.5" fill="#d4dae3"/>
-  <rect x="16" y="44" width="32" height="5" rx="1.5" fill="#ffffff"/>
+  <rect width="64" height="64" rx="14" fill="#f6f7f9"/>
+  <path d="M19 17 H55 V25 C45 26 40 31 40 38 C40 42 42 46 46 48 V52 H39 L36 49 H28 L25 52 H18 V48 C22 46 25 43 25 39 C25 35 23 32 19 30.5 L15 29 L6 22 V20 H19 Z" fill="#111318"/>
+  <polygon points="32,24 27,24 24,29 32,41" fill="#ffffff"/>
+  <polygon points="32,24 37,24 40,29 32,41" fill="#0088ee"/>
 </svg>`;
 
 export function renderWorkbenchHtml(baseUrl: string): string {
@@ -13,6 +13,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ton-anvil Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <script>
     (function() {
       var saved = null;
@@ -23,14 +24,14 @@ export function renderWorkbenchHtml(baseUrl: string): string {
   </script>
   <style>
     :root, [data-theme="light"] {
-      --bg: #f6f7f9;
+      --bg: #f5f6f8;
       --surface: #ffffff;
       --surface-alt: #f9fafb;
       --surface-hover: #f1f3f6;
       --border: #e2e5ea;
-      --border-strong: #cdd2da;
+      --border-strong: #c9cfd8;
       --text: #111318;
-      --text-secondary: #4e5664;
+      --text-secondary: #4a5260;
       --text-muted: #6c7482;
       --accent: #0077cc;
       --accent-hover: #0062ab;
@@ -40,34 +41,40 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       --danger-hover: #a81f1f;
       --danger-subtle: #fdf2f2;
       --danger-border: #f3c4c4;
-      --ok: #157a43;
+      --ok: #147a43;
       --code-bg: #f3f5f8;
       --code-text: #1c222d;
-      --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.04);
+      --logo-body: #111318;
+      --logo-left: #ffffff;
+      --logo-right: #0088ee;
+      --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.05), 0 1px 1px rgba(16, 24, 40, 0.03);
     }
 
     [data-theme="dark"] {
-      --bg: #111316;
-      --surface: #181b20;
-      --surface-alt: #14171c;
-      --surface-hover: #21252c;
-      --border: #282d36;
-      --border-strong: #373d49;
+      --bg: #101215;
+      --surface: #171a1f;
+      --surface-alt: #13161b;
+      --surface-hover: #20242c;
+      --border: #262b34;
+      --border-strong: #38404d;
       --text: #eef0f4;
       --text-secondary: #b0b7c3;
-      --text-muted: #7d8594;
+      --text-muted: #7e8695;
       --accent: #2f96f0;
       --accent-hover: #4ba6f5;
-      --accent-subtle: #162433;
+      --accent-subtle: #152333;
       --accent-text: #ffffff;
       --danger: #ef6464;
       --danger-hover: #f27c7c;
       --danger-subtle: #2b1819;
       --danger-border: #5a272a;
       --ok: #38b873;
-      --code-bg: #121519;
+      --code-bg: #111418;
       --code-text: #d6dce6;
-      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+      --logo-body: #eef0f4;
+      --logo-left: #171a1f;
+      --logo-right: #2f96f0;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
     }
 
     *, *::before, *::after { box-sizing: border-box; }
@@ -90,12 +97,13 @@ export function renderWorkbenchHtml(baseUrl: string): string {
 
     .num { font-variant-numeric: tabular-nums; }
 
-    /* Top app bar */
+    /* Top app bar with crisp brand accent line */
     .topbar {
       position: sticky;
       top: 0;
       z-index: 20;
       background: var(--surface);
+      border-top: 2px solid var(--accent);
       border-bottom: 1px solid var(--border);
     }
 
@@ -113,26 +121,26 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     .brand-group {
       display: flex;
       align-items: center;
-      gap: 16px;
+      gap: 14px;
       min-width: 0;
     }
 
     .brand {
       display: flex;
       align-items: center;
-      gap: 9px;
-      font-weight: 600;
-      font-size: 15px;
-      letter-spacing: -0.02em;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15.5px;
+      letter-spacing: -0.025em;
       color: var(--text);
       white-space: nowrap;
     }
 
-    .brand img {
-      width: 22px;
-      height: 22px;
-      border-radius: 5px;
+    .brand-mark {
+      width: 28px;
+      height: 28px;
       display: block;
+      flex-shrink: 0;
     }
 
     .divider-v {
@@ -152,10 +160,10 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     .topbar-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
     }
 
-    /* Navigation tabs */
+    /* Navigation tabs & chain bar */
     .subbar {
       background: var(--surface);
       border-bottom: 1px solid var(--border);
@@ -174,7 +182,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
 
     .tabs {
       display: flex;
-      gap: 2px;
+      gap: 4px;
     }
 
     .tab-btn {
@@ -183,11 +191,14 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       border: 0;
       border-bottom: 2px solid transparent;
       border-radius: 0;
-      padding: 11px 14px;
+      padding: 11px 13px;
       font-size: 13px;
       font-weight: 500;
       color: var(--text-secondary);
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
       transition: color 0.12s ease, border-color 0.12s ease;
     }
 
@@ -203,12 +214,45 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       font-weight: 600;
     }
 
+    .tab-btn svg, button svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
     .chain-controls {
       display: flex;
       align-items: center;
       gap: 6px;
       padding: 6px 0;
       flex-wrap: wrap;
+    }
+
+    .control-group {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--surface-alt);
+    }
+
+    .control-group button {
+      border: 0;
+      border-right: 1px solid var(--border);
+      border-radius: 0;
+      background: transparent;
+      padding: 4px 8px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .control-group button:last-child { border-right: 0; }
+    .control-group button:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); }
+    .control-group button.active-choice {
+      background: var(--accent);
+      color: var(--accent-text);
+      font-weight: 600;
     }
 
     /* Buttons & inputs */
@@ -228,13 +272,15 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       align-items: center;
       justify-content: center;
       gap: 6px;
-      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.08s ease;
     }
 
     button:hover:not(:disabled) {
       background: var(--surface-hover);
       border-color: var(--border-strong);
     }
+
+    button:active:not(:disabled) { transform: translateY(0.5px); }
 
     button:disabled {
       opacity: 0.45;
@@ -298,16 +344,15 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       font-family: inherit;
       font-size: 13px;
       outline: none;
-      transition: border-color 0.12s ease;
+      transition: border-color 0.12s ease, box-shadow 0.12s ease;
     }
 
     input:focus {
       border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-subtle);
     }
 
-    input::placeholder {
-      color: var(--text-muted);
-    }
+    input::placeholder { color: var(--text-muted); }
 
     /* Main container */
     .container {
@@ -319,6 +364,54 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     .tab-panel { display: none; }
     .tab-panel.active { display: block; }
 
+    /* KPI Summary Strip */
+    .kpi-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: var(--shadow-sm);
+      margin-bottom: 20px;
+      overflow: hidden;
+    }
+
+    .kpi-cell {
+      padding: 13px 16px;
+      border-right: 1px solid var(--border);
+      min-width: 0;
+    }
+
+    .kpi-cell:last-child { border-right: 0; }
+
+    .kpi-label {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .kpi-val {
+      margin-top: 4px;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .kpi-sub {
+      margin-top: 2px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
     .grid-2 {
       display: grid;
       grid-template-columns: 1.2fr 1fr;
@@ -327,6 +420,9 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     }
 
     @media (max-width: 960px) {
+      .kpi-strip { grid-template-columns: repeat(2, 1fr); }
+      .kpi-cell:nth-child(2) { border-right: 0; }
+      .kpi-cell:nth-child(1), .kpi-cell:nth-child(2) { border-bottom: 1px solid var(--border); }
       .grid-2 { grid-template-columns: 1fr; }
       .topbar-inner, .subbar-inner, .container { padding-left: 16px; padding-right: 16px; }
     }
@@ -339,10 +435,11 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       border-radius: 8px;
       box-shadow: var(--shadow-sm);
       overflow: hidden;
+      min-width: 0;
     }
 
     .panel-head {
-      padding: 13px 16px;
+      padding: 12px 16px;
       border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
@@ -403,8 +500,10 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     }
 
     th {
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
       color: var(--text-muted);
       background: var(--surface-alt);
       white-space: nowrap;
@@ -422,7 +521,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       display: inline-block;
     }
 
-    /* Clean switch control */
+    /* Switch panel */
     .switch-row {
       display: flex;
       align-items: center;
@@ -448,7 +547,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       margin-top: 2px;
     }
 
-    /* Trace and pending request items */
+    /* Trace & pending items */
     .list-item {
       border: 1px solid var(--border);
       border-radius: 6px;
@@ -461,7 +560,10 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       border-radius: 6px;
       background: var(--surface);
       overflow: hidden;
+      transition: border-color 0.12s ease;
     }
+
+    .trace-item:hover { border-color: var(--border-strong); }
 
     .trace-summary {
       width: 100%;
@@ -476,24 +578,32 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       gap: 4px;
     }
 
-    .trace-summary:hover {
-      background: var(--surface-alt);
-    }
+    .trace-summary:hover { background: var(--surface-alt); }
 
     .trace-detail {
       border-top: 1px solid var(--border);
-      padding: 10px 13px;
+      padding: 11px 13px;
       background: var(--surface-alt);
       font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .sub-heading {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 4px;
     }
 
     .status-ok { color: var(--ok); font-weight: 600; font-size: 12px; }
     .status-err { color: var(--danger); font-weight: 600; font-size: 12px; }
-
     .muted { color: var(--text-muted); font-size: 12.5px; }
-    .secondary { color: var(--text-secondary); font-size: 13px; }
 
-    /* Code blocks and steps */
+    /* Code blocks & step cards */
     pre {
       margin: 0;
       padding: 12px 14px;
@@ -525,14 +635,15 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       flex-direction: column;
       gap: 10px;
       min-width: 0;
+      box-shadow: var(--shadow-sm);
     }
 
     .step-num {
-      font-size: 11.5px;
-      font-weight: 600;
+      font-size: 11px;
+      font-weight: 700;
       color: var(--accent);
       text-transform: uppercase;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.05em;
     }
 
     .step-card h3 {
@@ -550,7 +661,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
 
     .endpoint-row {
       display: grid;
-      grid-template-columns: 150px 1fr auto;
+      grid-template-columns: 155px 1fr auto;
       gap: 10px;
       align-items: center;
       padding: 8px 0;
@@ -560,6 +671,17 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     .endpoint-row:last-child { border-bottom: 0; }
     .endpoint-label { font-size: 12.5px; font-weight: 500; color: var(--text-secondary); }
     .endpoint-url { font-size: 12px; color: var(--text); word-break: break-all; }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 110px 1fr;
+      gap: 6px 12px;
+      font-size: 12.5px;
+      padding: 10px 12px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
 
     .toast {
       position: fixed;
@@ -578,10 +700,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       z-index: 40;
     }
 
-    .toast.show {
-      opacity: 1;
-      transform: translateY(0);
-    }
+    .toast.show { opacity: 1; transform: translateY(0); }
   </style>
 </head>
 <body>
@@ -589,13 +708,19 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     <div class="topbar-inner">
       <div class="brand-group">
         <div class="brand">
-          <img src="/icon.svg" alt="ton-anvil" />
+          <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+            <path d="M19 17 H55 V25 C45 26 40 31 40 38 C40 42 42 46 46 48 V52 H39 L36 49 H28 L25 52 H18 V48 C22 46 25 43 25 39 C25 35 23 32 19 30.5 L15 29 L6 22 V20 H19 Z" fill="var(--logo-body)"/>
+            <polygon points="32,24 27,24 24,29 32,41" fill="var(--logo-left)"/>
+            <polygon points="32,24 37,24 40,29 32,41" fill="var(--logo-right)"/>
+          </svg>
           <span>ton-anvil</span>
         </div>
         <span class="divider-v"></span>
         <span id="meta-line" class="chain-meta num">Connecting to local TVM...</span>
       </div>
       <div class="topbar-actions">
+        <span id="live-status" class="chain-meta">Live</span>
+        <span class="divider-v"></span>
         <span id="clock-label" class="chain-meta mono"></span>
         <button id="theme-btn" type="button" onclick="toggleTheme()" aria-label="Toggle color theme">Theme</button>
       </div>
@@ -605,11 +730,31 @@ export function renderWorkbenchHtml(baseUrl: string): string {
   <nav class="subbar">
     <div class="subbar-inner">
       <div class="tabs" role="tablist">
-        <button class="tab-btn active" role="tab" data-tab="overview" onclick="switchTab('overview')">Overview</button>
-        <button class="tab-btn" role="tab" data-tab="connect" onclick="switchTab('connect')">Connect Your App</button>
-        <button class="tab-btn" role="tab" data-tab="tools" onclick="switchTab('tools')">Tokens &amp; Tools</button>
+        <button class="tab-btn active" role="tab" data-tab="overview" onclick="switchTab('overview')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          Overview
+        </button>
+        <button class="tab-btn" role="tab" data-tab="contracts" onclick="switchTab('contracts')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+          Contracts
+        </button>
+        <button class="tab-btn" role="tab" data-tab="connect" onclick="switchTab('connect')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a6 6 0 0 1-12 0V8z"/></svg>
+          Connect Your App
+        </button>
+        <button class="tab-btn" role="tab" data-tab="tools" onclick="switchTab('tools')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          Tokens &amp; Tools
+        </button>
       </div>
       <div class="chain-controls">
+        <span class="muted" style="font-size:12px;">Latency:</span>
+        <div class="control-group" role="group" aria-label="Simulated block latency">
+          <button id="lat-0" type="button" onclick="setBlockTime(0)">Instant</button>
+          <button id="lat-1500" type="button" onclick="setBlockTime(1500)">1.5s</button>
+          <button id="lat-3000" type="button" onclick="setBlockTime(3000)">3s Mainnet</button>
+        </div>
+        <span class="divider-v" style="margin:0 2px;"></span>
         <button class="sm" onclick="devCall('anvil_increaseTime', { seconds: 3600 })">+1h</button>
         <button class="sm" onclick="devCall('anvil_increaseTime', { seconds: 86400 })">+1d</button>
         <button class="sm" onclick="takeSnapshot()">Snapshot</button>
@@ -622,12 +767,35 @@ export function renderWorkbenchHtml(baseUrl: string): string {
   <main class="container">
     <!-- TAB 1: OVERVIEW -->
     <div id="tab-overview" class="tab-panel active">
+      <div class="kpi-strip">
+        <div class="kpi-cell">
+          <div class="kpi-label">Active Wallet</div>
+          <div class="kpi-val num" id="kpi-wallet-bal">-- TON</div>
+          <div class="kpi-sub mono" id="kpi-wallet-addr">loading...</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">Deployed Contracts</div>
+          <div class="kpi-val num" id="kpi-contracts">0</div>
+          <div class="kpi-sub">Click Contracts tab to run getters</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">Traces Recorded</div>
+          <div class="kpi-val num" id="kpi-traces">0</div>
+          <div class="kpi-sub" id="kpi-seqno">seqno 1</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">Block Latency</div>
+          <div class="kpi-val num" id="kpi-latency">Instant</div>
+          <div class="kpi-sub" id="kpi-fault">fault: none</div>
+        </div>
+      </div>
+
       <div class="grid-2">
         <div class="stack">
           <section class="panel">
             <div class="panel-head">
               <h2 class="panel-title">Local Seeded Wallets</h2>
-              <span class="panel-meta" id="active-wallet-meta">Select wallet used by TonConnect</span>
+              <span class="panel-meta">Active wallet signs TonConnect requests</span>
             </div>
             <div class="table-wrap">
               <table>
@@ -691,8 +859,8 @@ export function renderWorkbenchHtml(baseUrl: string): string {
 
           <section class="panel">
             <div class="panel-head">
-              <h2 class="panel-title">Quick Status</h2>
-              <button class="ghost sm" onclick="switchTab('connect')">Setup guide</button>
+              <h2 class="panel-title">Quick Endpoints</h2>
+              <button class="ghost sm" onclick="switchTab('connect')">Full setup guide</button>
             </div>
             <div class="panel-body" style="gap: 8px;">
               <div class="row-between">
@@ -713,7 +881,59 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       </div>
     </div>
 
-    <!-- TAB 2: CONNECT YOUR APP -->
+    <!-- TAB 2: CONTRACTS & GETTER INSPECTOR -->
+    <div id="tab-contracts" class="tab-panel">
+      <div class="grid-2">
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Deployed Contracts</h2>
+            <span class="panel-meta num" id="contracts-count">0 contracts</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Label</th>
+                  <th>Address</th>
+                  <th>Balance</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="contracts-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Contract Inspector &amp; Getter Runner</h2>
+            <span class="panel-meta">Call any TVM get-method live</span>
+          </div>
+          <div class="panel-body">
+            <div class="row">
+              <input id="inspect-addr" style="flex: 1; min-width: 220px;" placeholder="Contract address (or click Inspect on left)" />
+            </div>
+            <div id="inspect-meta" class="kv-grid" style="display:none;"></div>
+            <div class="row">
+              <input id="inspect-method" style="flex: 1; min-width: 150px;" placeholder="Getter name (e.g. get_mint_info, seqno)" value="get_mint_info" />
+              <input id="inspect-args" style="flex: 1; min-width: 120px;" placeholder="Args (optional, comma-separated)" />
+              <button class="primary" onclick="runContractGetter()">Run Getter</button>
+            </div>
+            <div class="row" id="quick-getters">
+              <span class="muted" style="font-size:12px;">Quick:</span>
+              <button class="sm" data-getter="get_mint_info">get_mint_info</button>
+              <button class="sm" data-getter="get_collection_data">get_collection_data</button>
+              <button class="sm" data-getter="get_nft_data">get_nft_data</button>
+              <button class="sm" data-getter="get_jetton_data">get_jetton_data</button>
+              <button class="sm" data-getter="seqno">seqno</button>
+            </div>
+            <pre id="inspect-output" class="mono" style="display:none;"></pre>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- TAB 3: CONNECT YOUR APP -->
     <div id="tab-connect" class="tab-panel">
       <div class="stack">
         <div class="step-grid">
@@ -740,7 +960,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
           <div class="step-card">
             <div class="step-num">Step 3</div>
             <h3>Read &amp; Send Against Local TVM</h3>
-            <p>Point TonAPI or Toncenter clients to this local URL. Transactions execute immediately on the in-memory TVM and show up under Overview.</p>
+            <p>Point TonAPI or Toncenter clients to this local URL. Flip Latency to 3s Mainnet to verify your frontend handles real confirmation delays.</p>
             <pre class="mono" id="snippet-api"></pre>
             <div class="row">
               <button class="sm" onclick="copyById('snippet-api', 'Copied API config')">Copy API Snippet</button>
@@ -758,7 +978,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       </div>
     </div>
 
-    <!-- TAB 3: TOKENS & TOOLS -->
+    <!-- TAB 4: TOKENS & TOOLS -->
     <div id="tab-tools" class="tab-panel">
       <div class="grid-2">
         <section class="panel">
@@ -808,6 +1028,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     let currentAuto = false;
     let activeAccountRaw = null;
     let expandedTraces = new Set();
+    let latestContracts = [];
     let toastTimer = null;
 
     function showToast(msg) {
@@ -855,6 +1076,21 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       if (el) copyText(el.textContent || '', label);
     }
 
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function shortAddr(a) {
+      if (!a) return '';
+      return a.length > 22 ? a.slice(0, 10) + '...' + a.slice(-8) : a;
+    }
+
+    function formatDeltaTon(nanoStr) {
+      const n = Number(nanoStr || 0) / 1e9;
+      const sign = n > 0 ? '+' : '';
+      return sign + n.toFixed(4) + ' TON';
+    }
+
     function initStaticContent() {
       updateThemeButton();
       document.getElementById('quick-base').textContent = BASE;
@@ -883,6 +1119,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
         ['TonConnect Bridge', BASE + '/bridge'],
         ['TonConnect Manifest', BASE + '/tonconnect-manifest.json'],
         ['Injected JS Bridge', BASE + '/tonconnect-inject.js'],
+        ['Live Dev SSE', BASE + '/_dev/events'],
         ['Dev JSON-RPC', BASE + '/rpc']
       ];
 
@@ -902,8 +1139,15 @@ export function renderWorkbenchHtml(baseUrl: string): string {
         body: JSON.stringify({ id: 'ui', jsonrpc: '2.0', method, params })
       });
       const data = await res.json();
-      await refresh();
+      if (method !== 'anvil_runGetMethod') {
+        await refresh();
+      }
       return data.result;
+    }
+
+    async function setBlockTime(ms) {
+      await devCall('anvil_setBlockTime', { ms });
+      showToast(ms === 0 ? 'Latency: Instant' : 'Latency: ' + (ms / 1000) + 's');
     }
 
     async function takeSnapshot() {
@@ -949,6 +1193,48 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       document.getElementById('tc-link').value = '';
       showToast('Paired external app');
       await refresh();
+    }
+
+    function selectContractForInspect(addr) {
+      document.getElementById('inspect-addr').value = addr;
+      const rec = latestContracts.find((c) => c.friendlyAddress === addr || c.rawAddress === addr);
+      const metaEl = document.getElementById('inspect-meta');
+      if (rec) {
+        metaEl.style.display = 'grid';
+        metaEl.innerHTML =
+          '<span class="muted">Label</span><span>' + escapeHtml(rec.label || 'Contract') + '</span>' +
+          '<span class="muted">Status</span><span class="mono">' + escapeHtml(rec.status) + '</span>' +
+          '<span class="muted">Balance</span><span class="num">' + (Number(rec.balance) / 1e9).toFixed(4) + ' TON</span>' +
+          '<span class="muted">Code Hash</span><span class="mono">' + escapeHtml(shortAddr(rec.codeHash || 'none')) + '</span>';
+      } else {
+        metaEl.style.display = 'none';
+      }
+      switchTab('contracts');
+    }
+
+    async function runContractGetter() {
+      const address = document.getElementById('inspect-addr').value.trim();
+      const method = document.getElementById('inspect-method').value.trim();
+      const rawArgs = document.getElementById('inspect-args').value.trim();
+      if (!address || !method) {
+        showToast('Enter contract address and getter name');
+        return;
+      }
+      const args = rawArgs ? rawArgs.split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const outEl = document.getElementById('inspect-output');
+      outEl.style.display = 'block';
+      outEl.textContent = 'Running ' + method + '...';
+      try {
+        const res = await fetch('/rpc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'inspect', jsonrpc: '2.0', method: 'anvil_runGetMethod', params: { address, method, args } })
+        });
+        const data = await res.json();
+        outEl.textContent = JSON.stringify(data.result ?? data, null, 2);
+      } catch (err) {
+        outEl.textContent = 'Error: ' + (err && err.message ? err.message : String(err));
+      }
     }
 
     async function deployAndMintUsdt() {
@@ -1001,15 +1287,6 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       el.textContent = JSON.stringify(obj, null, 2);
     }
 
-    function shortAddr(a) {
-      if (!a) return '';
-      return a.length > 22 ? a.slice(0, 10) + '...' + a.slice(-8) : a;
-    }
-
-    function escapeHtml(s) {
-      return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    }
-
     function toggleTrace(traceId) {
       if (expandedTraces.has(traceId)) {
         expandedTraces.delete(traceId);
@@ -1032,12 +1309,29 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       currentAuto = !!s.autoApprove;
       const activeAcc = (s.accounts || []).find((a) => a.active) || (s.accounts || [])[0];
       activeAccountRaw = activeAcc ? activeAcc.rawAddress : null;
+      latestContracts = s.contracts || [];
+
+      const blockMs = Number(s.blockTimeMs || 0);
+      document.getElementById('lat-0').classList.toggle('active-choice', blockMs === 0);
+      document.getElementById('lat-1500').classList.toggle('active-choice', blockMs === 1500);
+      document.getElementById('lat-3000').classList.toggle('active-choice', blockMs === 3000);
 
       const faultKind = s.nextFault ? s.nextFault.kind : null;
       document.getElementById('fault-label').textContent = faultKind || 'none';
       document.getElementById('fault-none-btn').classList.toggle('active-choice', !faultKind);
       document.getElementById('fault-bounce-btn').classList.toggle('active-choice', faultKind === 'bounce');
       document.getElementById('fault-oog-btn').classList.toggle('active-choice', faultKind === 'out_of_gas');
+
+      // KPI Strip
+      if (activeAcc) {
+        document.getElementById('kpi-wallet-bal').textContent = (Number(activeAcc.balance) / 1e9).toFixed(2) + ' TON';
+        document.getElementById('kpi-wallet-addr').textContent = 'Wallet #' + activeAcc.index + ' / ' + shortAddr(activeAcc.friendlyAddress);
+      }
+      document.getElementById('kpi-contracts').textContent = String(latestContracts.length);
+      document.getElementById('kpi-traces').textContent = String((s.traces || []).length);
+      document.getElementById('kpi-seqno').textContent = 'seqno ' + s.seqno;
+      document.getElementById('kpi-latency').textContent = blockMs === 0 ? 'Instant' : (blockMs / 1000) + 's';
+      document.getElementById('kpi-fault').textContent = faultKind ? ('fault: ' + faultKind) : 'fault: none';
 
       const autoBtn = document.getElementById('auto-btn');
       autoBtn.textContent = currentAuto ? 'ON' : 'OFF';
@@ -1068,6 +1362,30 @@ export function renderWorkbenchHtml(baseUrl: string): string {
           '</div></td>' +
           '</tr>';
       }).join('');
+
+      // Deployed Contracts Table
+      document.getElementById('contracts-count').textContent = latestContracts.length + ' contracts';
+      const cBody = document.getElementById('contracts-body');
+      if (latestContracts.length === 0) {
+        cBody.innerHTML = '<tr><td colspan="4" class="muted">No contracts deployed yet. Deploy a contract via your app or the Tools tab.</td></tr>';
+      } else {
+        cBody.innerHTML = latestContracts.map((c) => {
+          const ton = (Number(c.balance) / 1e9).toFixed(3);
+          return '<tr>' +
+            '<td><strong>' + escapeHtml(c.label || 'Contract') + '</strong></td>' +
+            '<td class="mono" title="' + escapeHtml(c.friendlyAddress) + '">' +
+              escapeHtml(shortAddr(c.friendlyAddress)) +
+              ' <button class="ghost sm" data-copy="' + escapeHtml(c.friendlyAddress) + '" data-label="Copied contract address">Copy</button>' +
+            '</td>' +
+            '<td class="num">' + ton + ' TON</td>' +
+            '<td><button class="sm" data-inspect-addr="' + escapeHtml(c.friendlyAddress) + '">Inspect</button></td>' +
+            '</tr>';
+        }).join('');
+        const inspectInput = document.getElementById('inspect-addr');
+        if (!inspectInput.value && latestContracts[0]) {
+          inspectInput.value = latestContracts[0].friendlyAddress;
+        }
+      }
 
       document.getElementById('pending-count').textContent = s.pendingRequests.length + ' pending';
       const pEl = document.getElementById('pending-list');
@@ -1108,20 +1426,36 @@ export function renderWorkbenchHtml(baseUrl: string): string {
           const isOpen = expandedTraces.has(tr.traceId);
           let detailHtml = '';
           if (isOpen) {
+            const diffs = tr.balanceDiffs || [];
+            const diffHtml = diffs.length > 0
+              ? '<div><div class="sub-heading">Balance Diffs</div>' +
+                  diffs.map((d) => {
+                    const neg = Number(d.deltaNanoton) < 0;
+                    return '<div class="row-between" style="padding:3px 0;">' +
+                      '<span class="mono">' + escapeHtml(shortAddr(d.friendlyAddress || d.account)) + '</span>' +
+                      '<span class="num ' + (neg ? 'status-err' : 'status-ok') + '">' + escapeHtml(formatDeltaTon(d.deltaNanoton)) + '</span>' +
+                    '</div>';
+                  }).join('') +
+                '</div>'
+              : '';
             const rows = txs.map((t, i) => {
               const fees = t.totalFees ? (Number(t.totalFees) / 1e9).toFixed(5) + ' TON' : '0';
-              return '<div style="padding:6px 0; border-bottom:1px solid var(--border);">' +
+              const exitLabel = t.success
+                ? 'OK'
+                : ('EXIT ' + (t.computeExitCode ?? '?') + (t.exitCodeLabel ? ' (' + t.exitCodeLabel + ')' : ''));
+              return '<div style="padding:5px 0; border-bottom:1px solid var(--border);">' +
                 '<div class="row-between">' +
                   '<span class="mono">#' + i + ' ' + escapeHtml(shortAddr(t.account || '')) + '</span>' +
                   '<span class="' + (t.success ? 'status-ok' : 'status-err') + '">' +
-                    (t.success ? 'OK' : 'EXIT ' + (t.exitCode ?? '?')) + ' | fee ' + fees +
+                    escapeHtml(exitLabel) + ' | fee ' + fees +
                   '</span>' +
                 '</div>' +
               '</div>';
             }).join('');
             detailHtml = '<div class="trace-detail">' +
-              '<div class="muted" style="margin-bottom:6px;">Trace ID: <span class="mono">' + escapeHtml(tr.traceId) + '</span></div>' +
-              rows +
+              '<div class="muted">Trace ID: <span class="mono">' + escapeHtml(tr.traceId) + '</span></div>' +
+              diffHtml +
+              '<div><div class="sub-heading">Message Hops</div>' + rows + '</div>' +
             '</div>';
           }
           return '<div class="trace-item">' +
@@ -1153,12 +1487,32 @@ export function renderWorkbenchHtml(baseUrl: string): string {
         devCall('anvil_rejectRequest', { id: btn.getAttribute('data-reject-req') });
       } else if (btn.hasAttribute('data-trace-id')) {
         toggleTrace(btn.getAttribute('data-trace-id'));
+      } else if (btn.hasAttribute('data-inspect-addr')) {
+        selectContractForInspect(btn.getAttribute('data-inspect-addr') || '');
+      } else if (btn.hasAttribute('data-getter')) {
+        document.getElementById('inspect-method').value = btn.getAttribute('data-getter') || '';
+        runContractGetter();
       }
     });
 
+    function connectLiveEvents() {
+      if (typeof EventSource === 'undefined') return;
+      const es = new EventSource('/_dev/events');
+      es.addEventListener('connected', () => {
+        document.getElementById('live-status').textContent = 'Live SSE';
+      });
+      es.addEventListener('state', () => {
+        refresh();
+      });
+      es.onerror = () => {
+        document.getElementById('live-status').textContent = 'Syncing';
+      };
+    }
+
     initStaticContent();
     refresh();
-    setInterval(refresh, 2000);
+    connectLiveEvents();
+    setInterval(refresh, 10000);
   </script>
 </body>
 </html>`;
