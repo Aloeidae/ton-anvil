@@ -32,3 +32,10 @@ jobs:
             release-assets/*.tgz
             release-assets/checksums.txt
           generate_release_notes: true
+      - name: Publish to npm (when NPM_TOKEN secret is set)
+        if: ${{ secrets.NPM_TOKEN != '' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > ~/.npmrc
+          npm publish --access public

@@ -104,6 +104,8 @@ npx ton-anvil --upstream http://127.0.0.1:8080 --port 8081 --auto-approve
 ## Repo Map
 
 ```text
+examples/
+  mini-app-e2e/             Vite + React + @tonconnect/ui-react Mini App E2E template
 contracts/
   jetton_minter.tolk        TEP-74 Jetton Minter (Tolk 1.5)
   jetton_wallet.tolk        TEP-74 Jetton Wallet with transfer, burn, and bounce recovery
