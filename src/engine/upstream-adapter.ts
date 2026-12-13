@@ -5,6 +5,7 @@ import {
   nftCollectionCode,
   nftItemCode,
 } from '../contracts/compiled.js';
+import { parseTvmInt } from './tvm-int.js';
 import { buildSignedExternalTransfer, deriveSeededWallets } from './wallets.js';
 import type {
   AccountSnapshot,
@@ -133,6 +134,8 @@ export class UpstreamAdapter implements ChainEngine {
   private listeners = new Set<(trace: IndexedTrace) => void>();
   private transactions: IndexedTransaction[] = [];
   private txByHash = new Map<string, IndexedTransaction>();
+  private txByMsgHash = new Map<string, IndexedTransaction>();
+  private contractLabels = new Map<string, string>();
   private traces: IndexedTrace[] = [];
   private traceById = new Map<string, IndexedTrace>();
   private seqno = 1;
@@ -154,6 +157,7 @@ export class UpstreamAdapter implements ChainEngine {
 
   static async create(opts: TonAnvilOptions & { upstream: string }): Promise<UpstreamAdapter> {
     const adapter = new UpstreamAdapter(opts.upstream, opts.globalId ?? -3);
+    adapter.blockTimeMs = Math.max(0, Math.min(Number(opts.blockTimeMs ?? 0) || 0, 15_000));
     adapter.wallets = await deriveSeededWallets({
       count: opts.accounts ?? 10,
       version: opts.walletVersion ?? 'v4r2',
@@ -262,7 +266,11 @@ export class UpstreamAdapter implements ChainEngine {
       interfaces,
       getMethods,
       isWallet: Boolean(seeded) || interfaces.includes('wallet'),
-      ...(seeded ? { name: `Anvil Wallet #${seeded.index}` } : {}),
+      ...(this.contractLabels.get(raw)
+        ? { name: this.contractLabels.get(raw) }
+        : seeded
+          ? { name: `Anvil Wallet #${seeded.index}` }
+          : {}),
     };
   }
 
@@ -273,6 +281,17 @@ export class UpstreamAdapter implements ChainEngine {
       if (!this.txByHash.has(tx.hash)) {
         this.transactions.unshift(tx);
         this.txByHash.set(tx.hash, tx);
+        this.txByHash.set(tx.hashBase64, tx);
+        if (tx.inMsg?.hash) {
+          this.txByMsgHash.set(tx.inMsg.hash, tx);
+          this.txByMsgHash.set(Buffer.from(tx.inMsg.hash, 'hex').toString('base64'), tx);
+        }
+        for (const outMsg of tx.outMsgs) {
+          if (outMsg.hash && !this.txByMsgHash.has(outMsg.hash)) {
+            this.txByMsgHash.set(outMsg.hash, tx);
+            this.txByMsgHash.set(Buffer.from(outMsg.hash, 'hex').toString('base64'), tx);
+          }
+        }
       }
     }
     if (this.traces.length > 500) {
@@ -301,6 +320,81 @@ export class UpstreamAdapter implements ChainEngine {
       }
     } catch {
       // Unparsed external message.
+    }
+
+    if (this.nextFault) {
+      const fault = this.nextFault;
+      this.nextFault = null;
+      if (fault.kind === 'delay_ms') {
+        const waitMs = Math.max(0, Math.min(fault.delayMs ?? 250, 10_000));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      } else if (fault.kind === 'out_of_gas' || fault.kind === 'bounce') {
+        this.seqno += 1;
+        const exitCode = fault.exitCode ?? (fault.kind === 'out_of_gas' ? -14 : 0xffff);
+        const targetRaw = fault.targetAddress
+          ? Address.parse(fault.targetAddress).toRawString()
+          : (destRaw ?? '0:' + '0'.repeat(64));
+        const failedTx: IndexedTransaction = {
+          hash,
+          hashBase64,
+          lt: BigInt(this.seqno) * 1_000_000n,
+          utime: this.getNow(),
+          account: targetRaw,
+          origStatus: 'active',
+          endStatus: 'active',
+          endBalance: 0n,
+          totalFees: 0n,
+          storageFee: 0n,
+          computeFee: 0n,
+          actionFee: 0n,
+          computeExitCode: exitCode,
+          actionResultCode: 0,
+          success: false,
+          aborted: true,
+          destroyed: false,
+          inMsg: {
+            hash,
+            msgType: 'ext_in_msg',
+            source: null,
+            destination: targetRaw,
+            value: 0n,
+            fwdFee: 0n,
+            ihrFee: 0n,
+            importFee: 0n,
+            createdLt: 0n,
+            createdAt: 0,
+            ihrDisabled: true,
+            bounce: false,
+            bounced: fault.kind === 'bounce',
+            opcode: null,
+            comment: null,
+            bodyBoc: boc.toString('base64'),
+            initBoc: null,
+          },
+          outMsgs: [],
+          rawBoc: '',
+          traceId: hash,
+          parentHash: null,
+          childrenHashes: [],
+          blockSeqno: this.seqno,
+        };
+        const trace: IndexedTrace = {
+          traceId: hash,
+          rootHash: hash,
+          utime: failedTx.utime,
+          lt: failedTx.lt,
+          emulated: false,
+          transactions: [failedTx],
+          actions: [],
+          accountsInvolved: [targetRaw],
+        };
+        this.recordTrace(trace);
+        return { hash, hashBase64, trace };
+      }
+    }
+
+    if (this.blockTimeMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.blockTimeMs));
     }
 
     await this.rpcCall('sendBoc', { boc: boc.toString('base64') });
@@ -451,19 +545,54 @@ export class UpstreamAdapter implements ChainEngine {
       method,
       stack: encoded,
     });
-    const parsedStack: TupleItem[] = (res.stack ?? []).map((entry) => {
-      const [kind, val] = entry;
-      if (kind === 'num') {
-        return { type: 'int', value: BigInt(String(val)) };
+    const parseEntry = (entry: unknown): TupleItem => {
+      if (Array.isArray(entry)) {
+        const [kind, val] = entry as [string, unknown];
+        if (kind === 'num') {
+          return { type: 'int', value: parseTvmInt(String(val)) };
+        }
+        if (kind === 'nan') {
+          return { type: 'nan' };
+        }
+        if (
+          (kind === 'cell' || kind === 'slice' || kind === 'builder') &&
+          typeof val === 'object' &&
+          val !== null &&
+          'bytes' in val
+        ) {
+          return {
+            type: kind,
+            cell: Cell.fromBase64(String((val as { bytes: string }).bytes)),
+          };
+        }
+        if ((kind === 'tuple' || kind === 'list') && typeof val === 'object' && val !== null && 'elements' in val) {
+          const elements = (val as { elements?: unknown[] }).elements ?? [];
+          return { type: 'tuple', items: elements.map(parseEntry) };
+        }
+        return { type: 'null' };
       }
-      if ((kind === 'cell' || kind === 'slice') && typeof val === 'object' && val !== null && 'bytes' in val) {
-        return {
-          type: kind === 'slice' ? 'slice' : 'cell',
-          cell: Cell.fromBase64(String((val as { bytes: string }).bytes)),
-        };
+      if (typeof entry === 'object' && entry !== null) {
+        const obj = entry as Record<string, unknown>;
+        const t = String(obj['@type'] ?? '');
+        if (t === 'tvm.stackEntryNumber' && obj.number) return parseEntry(obj.number);
+        if (t === 'tvm.numberDecimal') return { type: 'int', value: parseTvmInt(String(obj.number ?? '0')) };
+        if (t === 'tvm.stackEntryCell' && obj.cell) return parseEntry(obj.cell);
+        if (t === 'tvm.cell') return { type: 'cell', cell: Cell.fromBase64(String(obj.bytes ?? '')) };
+        if (t === 'tvm.stackEntrySlice' && obj.slice) return parseEntry(obj.slice);
+        if (t === 'tvm.slice') return { type: 'slice', cell: Cell.fromBase64(String(obj.bytes ?? '')) };
+        if (t === 'tvm.stackEntryBuilder' && obj.builder) return parseEntry(obj.builder);
+        if (t === 'tvm.builder') return { type: 'builder', cell: Cell.fromBase64(String(obj.bytes ?? '')) };
+        if ((t === 'tvm.stackEntryTuple' && obj.tuple) || (t === 'tvm.stackEntryList' && obj.list)) {
+          return parseEntry(obj.tuple ?? obj.list);
+        }
+        if (t === 'tvm.tuple' || t === 'tvm.list') {
+          const elements = Array.isArray(obj.elements) ? obj.elements : [];
+          return { type: 'tuple', items: elements.map(parseEntry) };
+        }
       }
       return { type: 'null' };
-    });
+    };
+    const parsedStack: TupleItem[] = (res.stack ?? []).map(parseEntry);
     return {
       success: res.exit_code === 0,
       exitCode: res.exit_code,
@@ -543,6 +672,26 @@ export class UpstreamAdapter implements ChainEngine {
     return [];
   }
 
+  labelContract(address: Address, label: string): DeployedContractRecord {
+    const raw = address.toRawString();
+    const trimmed = label.trim();
+    if (trimmed) {
+      this.contractLabels.set(raw, trimmed);
+    } else {
+      this.contractLabels.delete(raw);
+    }
+    return {
+      rawAddress: raw,
+      friendlyAddress: address.toString({ testOnly: this.globalId === -3, bounceable: true }),
+      deployedAt: this.getNow(),
+      label: trimmed || undefined,
+    };
+  }
+
+  async createWallet(): Promise<SeededWallet> {
+    throw new Error('createWallet() is only available in local sandbox mode');
+  }
+
   snapshot(): string {
     throw new Error('snapshot() is only available in local sandbox mode');
   }
@@ -595,6 +744,10 @@ export class UpstreamAdapter implements ChainEngine {
     return this.txByHash.get(hash) ?? null;
   }
 
+  getTransactionByMessageHash(hash: string): IndexedTransaction | null {
+    return this.txByMsgHash.get(hash) ?? null;
+  }
+
   getTraces(filter?: { address?: string; limit?: number }): IndexedTrace[] {
     let list = this.traces;
     if (filter?.address) {
@@ -616,12 +769,20 @@ export class UpstreamAdapter implements ChainEngine {
     return [];
   }
 
+  getJettonHolders(): JettonWalletRecord[] {
+    return [];
+  }
+
   getAccountJettons(): JettonWalletRecord[] {
     return [];
   }
 
   getNftCollection(): NftCollectionRecord | null {
     return null;
+  }
+
+  getNftCollections(): NftCollectionRecord[] {
+    return [];
   }
 
   getNftItem(): NftItemRecord | null {

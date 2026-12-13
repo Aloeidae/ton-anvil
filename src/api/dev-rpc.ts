@@ -1,15 +1,16 @@
 import { Address, beginCell, Cell, toNano, type TupleItem } from '@ton/core';
 import { decodeExitCode } from '../engine/exit-codes.js';
+import { formatTvmHex, parseTvmInt } from '../engine/tvm-int.js';
 import {
   generateTelegramInitData,
   type LocalTonConnectBridge,
 } from '../tonconnect/bridge.js';
-import type { ChainEngine, NextFaultRule } from '../types.js';
+import type { ChainEngine, NextFaultRule, WalletVersion } from '../types.js';
 
 function parseGetterArg(raw: unknown): TupleItem {
   const s = String(raw ?? '').trim();
-  if (/^-?\d+$/.test(s) || /^0x[0-9a-fA-F]+$/.test(s)) {
-    return { type: 'int', value: BigInt(s) };
+  if (/^[+-]?\d+$/.test(s) || /^[+-]?0x[0-9a-fA-F]+$/i.test(s)) {
+    return { type: 'int', value: parseTvmInt(s) };
   }
   try {
     const addr = Address.parse(s);
@@ -27,10 +28,97 @@ function parseGetterArg(raw: unknown): TupleItem {
   return { type: 'slice', cell: beginCell().storeStringTail(s).endCell() };
 }
 
+function tryReadAddress(item: TupleItem | undefined, testOnly: boolean): string | null {
+  if (!item || (item.type !== 'slice' && item.type !== 'cell' && item.type !== 'builder')) {
+    return null;
+  }
+  try {
+    const addr = item.cell.beginParse().loadAddress();
+    return addr ? addr.toString({ testOnly, bounceable: true }) : null;
+  } catch {
+    return null;
+  }
+}
+
+function tryReadBoc(item: TupleItem | undefined): string | null {
+  if (!item || (item.type !== 'slice' && item.type !== 'cell' && item.type !== 'builder')) {
+    return null;
+  }
+  return item.cell.toBoc().toString('base64');
+}
+
+function decodeKnownGetter(
+  method: string,
+  stack: TupleItem[],
+  testOnly: boolean,
+): Record<string, unknown> | undefined {
+  switch (method) {
+    case 'get_jetton_data': {
+      if (stack.length < 5 || stack[0]?.type !== 'int' || stack[1]?.type !== 'int') return undefined;
+      return {
+        total_supply: stack[0].value.toString(),
+        mintable: stack[1].value !== 0n,
+        admin_address: tryReadAddress(stack[2], testOnly),
+        jetton_content_boc: tryReadBoc(stack[3]),
+        jetton_wallet_code_boc: tryReadBoc(stack[4]),
+      };
+    }
+    case 'get_wallet_data': {
+      if (stack.length < 4 || stack[0]?.type !== 'int') return undefined;
+      return {
+        balance: stack[0].value.toString(),
+        owner_address: tryReadAddress(stack[1], testOnly),
+        jetton_master_address: tryReadAddress(stack[2], testOnly),
+        jetton_wallet_code_boc: tryReadBoc(stack[3]),
+      };
+    }
+    case 'get_collection_data': {
+      if (stack.length < 3 || stack[0]?.type !== 'int') return undefined;
+      return {
+        next_item_index: stack[0].value.toString(),
+        collection_content_boc: tryReadBoc(stack[1]),
+        owner_address: tryReadAddress(stack[2], testOnly),
+      };
+    }
+    case 'get_nft_data': {
+      if (stack.length < 5 || stack[0]?.type !== 'int' || stack[1]?.type !== 'int') return undefined;
+      return {
+        init: stack[0].value !== 0n,
+        index: stack[1].value.toString(),
+        collection_address: tryReadAddress(stack[2], testOnly),
+        owner_address: tryReadAddress(stack[3], testOnly),
+        individual_content_boc: tryReadBoc(stack[4]),
+      };
+    }
+    case 'seqno': {
+      if (stack[0]?.type !== 'int') return undefined;
+      return { seqno: Number(stack[0].value) };
+    }
+    case 'get_public_key': {
+      if (stack[0]?.type !== 'int') return undefined;
+      const pk = stack[0].value;
+      return {
+        public_key_hex: (pk < 0n ? 0n : pk).toString(16).padStart(64, '0'),
+        public_key_int: pk.toString(),
+      };
+    }
+    case 'get_subwallet_id': {
+      if (stack[0]?.type !== 'int') return undefined;
+      return { subwallet_id: stack[0].value.toString() };
+    }
+    case 'is_signature_allowed': {
+      if (stack[0]?.type !== 'int') return undefined;
+      return { signature_allowed: stack[0].value !== 0n };
+    }
+    default:
+      return undefined;
+  }
+}
+
 function formatTupleItem(item: TupleItem, testOnly: boolean): unknown {
   switch (item.type) {
     case 'int':
-      return { type: 'int', value: item.value.toString(), hex: '0x' + item.value.toString(16) };
+      return { type: 'int', value: item.value.toString(), hex: formatTvmHex(item.value) };
     case 'null':
       return { type: 'null', value: null };
     case 'nan':
@@ -188,6 +276,36 @@ export async function handleDevMethod(
       return detailed;
     }
 
+    case 'anvil_labelContract': {
+      const addr = Address.parse(String(params.address ?? ''));
+      const label = String(params.label ?? '').trim();
+      if (!label) {
+        throw new Error('Missing contract label');
+      }
+      return engine.labelContract(addr, label);
+    }
+
+    case 'anvil_createWallet': {
+      const versionParam = params.version ? String(params.version) : undefined;
+      if (versionParam && versionParam !== 'v4r2' && versionParam !== 'v5r1') {
+        throw new Error(`Unsupported wallet version: ${versionParam}`);
+      }
+      const wallet = await engine.createWallet({
+        version: versionParam as WalletVersion | undefined,
+        balanceTon: params.balanceTon !== undefined ? Number(params.balanceTon) : undefined,
+      });
+      const acc = await engine.getAccount(wallet.address);
+      return {
+        index: wallet.index,
+        version: wallet.version,
+        rawAddress: wallet.rawAddress,
+        friendlyAddress: wallet.friendlyAddress,
+        publicKey: wallet.publicKeyHex,
+        balance: acc.balance.toString(),
+        status: acc.status,
+      };
+    }
+
     case 'anvil_runGetMethod': {
       const addr = Address.parse(String(params.address ?? ''));
       const getterName = String(params.method ?? '').trim();
@@ -198,11 +316,13 @@ export async function handleDevMethod(
       const stackArgs = rawArgs.map(parseGetterArg);
       const res = await engine.runGetMethod(addr, getterName, stackArgs);
       const testOnly = engine.globalId === -3;
+      const decoded = res.success ? decodeKnownGetter(getterName, res.stack, testOnly) : undefined;
       return {
         success: res.success,
         exitCode: res.exitCode,
         exitCodeLabel: decodeExitCode(res.exitCode),
         gasUsed: res.gasUsed,
+        ...(decoded ? { decoded } : {}),
         stack: res.stack.map((item) => formatTupleItem(item, testOnly)),
       };
     }

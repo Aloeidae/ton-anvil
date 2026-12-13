@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Address, beginCell, Cell, type TupleItem } from '@ton/core';
+import { formatTvmHex, parseTvmInt } from '../engine/tvm-int.js';
 import type {
   AccountSnapshot,
   ChainEngine,
@@ -66,7 +67,7 @@ function formatTonApiStack(stack: TupleItem[]): unknown[] {
   return stack.map((item) => {
     switch (item.type) {
       case 'int':
-        return { type: 'num', num: `0x${item.value.toString(16)}` };
+        return { type: 'num', num: formatTvmHex(item.value) };
       case 'nan':
         return { type: 'nan' };
       case 'null':
@@ -74,7 +75,7 @@ function formatTonApiStack(stack: TupleItem[]): unknown[] {
       case 'cell':
         return { type: 'cell', cell: item.cell.toBoc().toString('hex') };
       case 'slice':
-        return { type: 'cell', cell: item.cell.toBoc().toString('hex') };
+        return { type: 'slice', slice: item.cell.toBoc().toString('hex') };
       case 'builder':
         return { type: 'cell', cell: item.cell.toBoc().toString('hex') };
       case 'tuple':
@@ -88,8 +89,8 @@ function formatTonApiStack(stack: TupleItem[]): unknown[] {
 function parseTonApiGetArgs(args: string[]): TupleItem[] {
   return args.map((arg) => {
     const trimmed = arg.trim();
-    if (/^-?0x[0-9a-fA-F]+$/.test(trimmed) || /^-?\d+$/.test(trimmed)) {
-      return { type: 'int', value: BigInt(trimmed) };
+    if (/^[+-]?0x[0-9a-fA-F]+$/i.test(trimmed) || /^[+-]?\d+$/.test(trimmed)) {
+      return { type: 'int', value: parseTvmInt(trimmed) };
     }
     try {
       const addr = Address.parse(trimmed);
@@ -525,9 +526,41 @@ export async function handleTonApiV2Route(
     }
 
     if (method === 'GET' && sub === 'jettons') {
+      if (parts[3] === 'history') {
+        const limit = Number(query.get('limit') ?? 20);
+        const traces = engine
+          .getTraces({ address: raw, limit: Math.max(limit * 3, 100) })
+          .filter((tr) => tr.actions.some((a) => a.type === 'JettonTransfer'))
+          .slice(0, limit);
+        const last = traces[traces.length - 1];
+        return {
+          status: 200,
+          payload: {
+            events: traces.map((tr) => formatTonApiAccountEvent(tr, raw)),
+            next_from: last ? Number(last.lt) : 0,
+          },
+        };
+      }
       const jws = engine.getAccountJettons(raw);
       if (parts[3]) {
         const masterRaw = Address.parse(decodeURIComponent(parts[3])).toRawString();
+        if (parts[4] === 'history') {
+          const limit = Number(query.get('limit') ?? 20);
+          const traces = engine
+            .getTraces({ address: raw, limit: Math.max(limit * 3, 100) })
+            .filter((tr) =>
+              tr.actions.some((a) => a.type === 'JettonTransfer' && a.jettonAddress === masterRaw),
+            )
+            .slice(0, limit);
+          const last = traces[traces.length - 1];
+          return {
+            status: 200,
+            payload: {
+              events: traces.map((tr) => formatTonApiAccountEvent(tr, raw)),
+              next_from: last ? Number(last.lt) : 0,
+            },
+          };
+        }
         const found = jws.find((w) => w.masterAddress === masterRaw);
         const master = engine.getJettonMaster(masterRaw);
         if (!found || !master) {
@@ -557,7 +590,11 @@ export async function handleTonApiV2Route(
     }
 
     if (method === 'GET' && sub === 'nfts') {
-      const items = engine.getAccountNfts(raw);
+      const colParam = query.get('collection');
+      const colRaw = colParam ? Address.parse(colParam).toRawString() : null;
+      const items = engine
+        .getAccountNfts(raw)
+        .filter((item) => !colRaw || item.collectionAddress === colRaw);
       return {
         status: 200,
         payload: {
@@ -566,6 +603,13 @@ export async function handleTonApiV2Route(
           ),
         },
       };
+    }
+
+    if (method === 'POST' && sub === 'events' && parts[3] === 'emulate') {
+      const boc = String(body.boc ?? '');
+      if (!boc) return { status: 400, payload: { error: 'Missing boc field' } };
+      const emu = await engine.emulateExternalMessage(decodeBocString(boc));
+      return { status: 200, payload: formatTonApiAccountEvent(emu.trace, raw) };
     }
 
     if (method === 'GET' && sub === 'events') {
@@ -660,6 +704,12 @@ export async function handleTonApiV2Route(
       return { status: 200, payload: formatTonApiTransaction(tx) };
     }
 
+    if (method === 'GET' && parts[1] === 'messages' && parts[2] && parts[3] === 'transaction') {
+      const tx = engine.getTransactionByMessageHash(decodeURIComponent(parts[2]));
+      if (!tx) return { status: 404, payload: { error: 'Transaction not found for message' } };
+      return { status: 200, payload: formatTonApiTransaction(tx) };
+    }
+
     if (parts[1] === 'accounts' && parts[2]) {
       const addr = Address.parse(decodeURIComponent(parts[2]));
       const raw = addr.toRawString();
@@ -686,14 +736,26 @@ export async function handleTonApiV2Route(
           args = parseTonApiGetArgs(query.getAll('args'));
         } else if (method === 'POST' && Array.isArray(body.args)) {
           args = (body.args as Array<{ type?: string; value?: string }>).map((a) => {
-            if (a.type === 'int257' || a.type === 'num') {
-              return { type: 'int', value: BigInt(String(a.value ?? '0')) };
+            if (a.type === 'int257' || a.type === 'num' || a.type === 'tinyint') {
+              return { type: 'int', value: parseTvmInt(String(a.value ?? '0')) };
+            }
+            if (a.type === 'nan') {
+              return { type: 'nan' };
+            }
+            if (a.type === 'null') {
+              return { type: 'null' };
             }
             if (a.type === 'cell_boc_base64') {
               return { type: 'cell', cell: Cell.fromBase64(String(a.value ?? '')) };
             }
+            if (a.type === 'cell_boc_hex') {
+              return { type: 'cell', cell: Cell.fromBoc(Buffer.from(String(a.value ?? ''), 'hex'))[0] };
+            }
             if (a.type === 'slice_boc_hex') {
               return { type: 'slice', cell: Cell.fromBoc(Buffer.from(String(a.value ?? ''), 'hex'))[0] };
+            }
+            if (a.type === 'slice_boc_base64') {
+              return { type: 'slice', cell: Cell.fromBase64(String(a.value ?? '')) };
             }
             return { type: 'null' };
           });
@@ -761,6 +823,14 @@ export async function handleTonApiV2Route(
     }
   }
 
+  // /v2/wallet/{account_id}/seqno
+  if (method === 'GET' && parts[0] === 'wallet' && parts[1] && parts[2] === 'seqno') {
+    const addr = Address.parse(decodeURIComponent(parts[1]));
+    const seqRes = await engine.runGetMethod(addr, 'seqno');
+    const seqno = seqRes.success && seqRes.stack[0]?.type === 'int' ? Number(seqRes.stack[0].value) : 0;
+    return { status: 200, payload: { seqno } };
+  }
+
   // /v2/wallet/emulate (MessageConsequences)
   if (method === 'POST' && subpath === 'wallet/emulate') {
     const boc = String(body.boc ?? '');
@@ -784,11 +854,41 @@ export async function handleTonApiV2Route(
 
   // /v2/jettons/...
   if (parts[0] === 'jettons') {
+    if (method === 'POST' && parts[1] === '_bulk') {
+      const ids = Array.isArray(body.account_ids) ? body.account_ids.map(String) : [];
+      const jettons = ids
+        .map((id) => engine.getJettonMaster(Address.parse(id).toRawString()))
+        .filter((m): m is JettonMasterRecord => Boolean(m))
+        .map((m) => formatJettonInfo(m, engine.getJettonHolders(m.address).length));
+      return { status: 200, payload: { jettons } };
+    }
     if (method === 'GET' && !parts[1]) {
       return {
         status: 200,
         payload: {
-          jettons: engine.getJettonMasters().map((m) => formatJettonInfo(m, 0)),
+          jettons: engine
+            .getJettonMasters()
+            .map((m) => formatJettonInfo(m, engine.getJettonHolders(m.address).length)),
+        },
+      };
+    }
+    if (method === 'GET' && parts[1] && parts[2] === 'holders') {
+      const addr = Address.parse(decodeURIComponent(parts[1])).toRawString();
+      const master = engine.getJettonMaster(addr);
+      if (!master) return { status: 404, payload: { error: 'Jetton not found' } };
+      const holders = engine.getJettonHolders(addr);
+      const offset = Math.max(0, Number(query.get('offset') ?? 0) || 0);
+      const limit = Math.max(1, Number(query.get('limit') ?? 1000) || 1000);
+      const page = holders.slice(offset, offset + limit);
+      return {
+        status: 200,
+        payload: {
+          addresses: page.map((h) => ({
+            address: h.walletAddress,
+            owner: accountAddressJson(h.ownerAddress, true),
+            balance: h.balance.toString(),
+          })),
+          total: holders.length,
         },
       };
     }
@@ -796,12 +896,32 @@ export async function handleTonApiV2Route(
       const addr = Address.parse(decodeURIComponent(parts[1])).toRawString();
       const master = engine.getJettonMaster(addr);
       if (!master) return { status: 404, payload: { error: 'Jetton not found' } };
-      return { status: 200, payload: formatJettonInfo(master, 0) };
+      return {
+        status: 200,
+        payload: formatJettonInfo(master, engine.getJettonHolders(addr).length),
+      };
     }
   }
 
   // /v2/nfts/...
   if (parts[0] === 'nfts') {
+    if (method === 'POST' && parts[1] === '_bulk') {
+      const ids = Array.isArray(body.account_ids) ? body.account_ids.map(String) : [];
+      const nft_items = ids
+        .map((id) => engine.getNftItem(Address.parse(id).toRawString()))
+        .filter((item): item is NftItemRecord => Boolean(item))
+        .map((item) => formatNftItem(item, engine.getNftCollection(item.collectionAddress)));
+      return { status: 200, payload: { nft_items } };
+    }
+    if (method === 'GET' && parts[1] === 'collections' && !parts[2]) {
+      const offset = Math.max(0, Number(query.get('offset') ?? 0) || 0);
+      const limit = Math.max(1, Number(query.get('limit') ?? 100) || 100);
+      const cols = engine.getNftCollections().slice(offset, offset + limit);
+      return {
+        status: 200,
+        payload: { nft_collections: cols.map(formatNftCollection) },
+      };
+    }
     if (method === 'GET' && parts[1] === 'collections' && parts[2]) {
       const colAddr = Address.parse(decodeURIComponent(parts[2])).toRawString();
       const col = engine.getNftCollection(colAddr);

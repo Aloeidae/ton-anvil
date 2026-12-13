@@ -225,6 +225,8 @@ export interface ChainEngine {
   setBlockTime(ms: number): number;
   getBlockTime(): number;
   getDeployedContracts(): DeployedContractRecord[];
+  labelContract(address: Address, label: string): DeployedContractRecord;
+  createWallet(params?: { version?: WalletVersion; balanceTon?: number }): Promise<SeededWallet>;
   snapshot(): string;
   revert(snapshotId: string): Promise<boolean>;
   reset(): Promise<void>;
@@ -248,12 +250,15 @@ export interface ChainEngine {
   mintMockNft(collectionAddress: Address, owner: Address, metadata?: { name?: string; description?: string; image?: string }): Promise<NftItemRecord>;
   getTransactions(filter?: { address?: string; limit?: number; beforeLt?: bigint }): IndexedTransaction[];
   getTransactionByHash(hash: string): IndexedTransaction | null;
+  getTransactionByMessageHash(hash: string): IndexedTransaction | null;
   getTraces(filter?: { address?: string; limit?: number }): IndexedTrace[];
   getTraceById(traceId: string): IndexedTrace | null;
   getJettonMaster(address: string): JettonMasterRecord | null;
   getJettonMasters(): JettonMasterRecord[];
+  getJettonHolders(masterAddress: string): JettonWalletRecord[];
   getAccountJettons(ownerAddress: string): JettonWalletRecord[];
   getNftCollection(address: string): NftCollectionRecord | null;
+  getNftCollections(): NftCollectionRecord[];
   getNftItem(address: string): NftItemRecord | null;
   getAccountNfts(ownerAddress: string): NftItemRecord[];
   getCollectionNfts(collectionAddress: string): NftItemRecord[];

@@ -36,81 +36,96 @@ function deriveSubMnemonic(rootSeed: Buffer, index: number): string[] {
   return words;
 }
 
-export async function deriveSeededWallets(opts: {
-  count: number;
+export async function deriveWalletAtIndex(opts: {
+  index: number;
   version: WalletVersion;
   globalId: number;
   mnemonic?: string;
-}): Promise<SeededWallet[]> {
+}): Promise<SeededWallet> {
   const baseWords = (opts.mnemonic ?? DEFAULT_DEV_MNEMONIC)
     .trim()
     .split(/\s+/)
     .filter(Boolean);
   const rootKey = await mnemonicToPrivateKey(baseWords);
   const rootSeed = Buffer.from(rootKey.secretKey.subarray(0, 32));
-  const wallets: SeededWallet[] = [];
 
-  for (let i = 0; i < opts.count; i++) {
-    let kp: { publicKey: Buffer; secretKey: Buffer };
-    let words: string[];
-    if (i === 0) {
-      kp = rootKey;
-      words = baseWords;
-    } else {
-      const childSeed = createHmac('sha256', rootSeed)
-        .update(`m/44'/607'/${i}'`)
-        .digest();
-      kp = keyPairFromSeed(childSeed);
-      words = deriveSubMnemonic(rootSeed, i);
-      childSeed.fill(0);
-    }
+  let kp: { publicKey: Buffer; secretKey: Buffer };
+  let words: string[];
+  if (opts.index === 0) {
+    kp = rootKey;
+    words = baseWords;
+  } else {
+    const childSeed = createHmac('sha256', rootSeed)
+      .update(`m/44'/607'/${opts.index}'`)
+      .digest();
+    kp = keyPairFromSeed(childSeed);
+    words = deriveSubMnemonic(rootSeed, opts.index);
+    childSeed.fill(0);
+  }
+  rootSeed.fill(0);
 
-    let address: Address;
-    let init: { code: Cell; data: Cell };
-    let walletId: number;
+  let address: Address;
+  let init: { code: Cell; data: Cell };
+  let walletId: number;
 
-    if (opts.version === 'v5r1') {
-      const wallet = WalletContractV5R1.create({
-        publicKey: kp.publicKey,
-        walletId: {
-          networkGlobalId: opts.globalId,
-          context: {
-            workchain: 0,
-            walletVersion: 'v5r1',
-            subwalletNumber: 0,
-          },
+  if (opts.version === 'v5r1') {
+    const wallet = WalletContractV5R1.create({
+      publicKey: kp.publicKey,
+      walletId: {
+        networkGlobalId: opts.globalId,
+        context: {
+          workchain: 0,
+          walletVersion: 'v5r1',
+          subwalletNumber: 0,
         },
-      });
-      address = wallet.address;
-      init = wallet.init;
-      walletId = opts.globalId;
-    } else {
-      walletId = DEFAULT_WALLET_V4_ID;
-      const wallet = WalletContractV4.create({
-        workchain: 0,
-        publicKey: kp.publicKey,
-        walletId,
-      });
-      address = wallet.address;
-      init = wallet.init;
-    }
-
-    const stateInitCell = beginCell().store(storeStateInit(init)).endCell();
-    wallets.push({
-      index: i,
-      version: opts.version,
-      mnemonic: words,
-      publicKeyHex: kp.publicKey.toString('hex'),
-      secretKeyHex: kp.secretKey.toString('hex'),
-      address,
-      rawAddress: address.toRawString(),
-      friendlyAddress: address.toString({ testOnly: opts.globalId === -3, bounceable: false }),
-      walletId,
-      stateInitBoc: stateInitCell.toBoc().toString('base64'),
+      },
     });
+    address = wallet.address;
+    init = wallet.init;
+    walletId = opts.globalId;
+  } else {
+    walletId = DEFAULT_WALLET_V4_ID;
+    const wallet = WalletContractV4.create({
+      workchain: 0,
+      publicKey: kp.publicKey,
+      walletId,
+    });
+    address = wallet.address;
+    init = wallet.init;
   }
 
-  rootSeed.fill(0);
+  const stateInitCell = beginCell().store(storeStateInit(init)).endCell();
+  return {
+    index: opts.index,
+    version: opts.version,
+    mnemonic: words,
+    publicKeyHex: kp.publicKey.toString('hex'),
+    secretKeyHex: kp.secretKey.toString('hex'),
+    address,
+    rawAddress: address.toRawString(),
+    friendlyAddress: address.toString({ testOnly: opts.globalId === -3, bounceable: false }),
+    walletId,
+    stateInitBoc: stateInitCell.toBoc().toString('base64'),
+  };
+}
+
+export async function deriveSeededWallets(opts: {
+  count: number;
+  version: WalletVersion;
+  globalId: number;
+  mnemonic?: string;
+}): Promise<SeededWallet[]> {
+  const wallets: SeededWallet[] = [];
+  for (let i = 0; i < opts.count; i++) {
+    wallets.push(
+      await deriveWalletAtIndex({
+        index: i,
+        version: opts.version,
+        globalId: opts.globalId,
+        mnemonic: opts.mnemonic,
+      }),
+    );
+  }
   return wallets;
 }
 

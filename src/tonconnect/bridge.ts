@@ -6,6 +6,20 @@ import nacl from 'tweetnacl';
 import { buildSignedExternalTransfer, createTonProof } from '../engine/wallets.js';
 import type { ChainEngine, OutgoingWalletMessage, SeededWallet } from '../types.js';
 
+export const APP_VERSION = '0.3.0';
+
+function maxMessagesForWallet(wallet: SeededWallet): number {
+  return wallet.version === 'v5r1' ? 255 : 4;
+}
+
+function buildDeviceFeatures(wallet: SeededWallet) {
+  return [
+    'SendTransaction',
+    { name: 'SendTransaction', maxMessages: maxMessagesForWallet(wallet) },
+    { name: 'SignData', types: ['text', 'binary', 'cell'] },
+  ];
+}
+
 export interface TonConnectTxMessage {
   address: string;
   amount: string;
@@ -340,13 +354,9 @@ export class LocalTonConnectBridge {
         device: {
           platform: 'linux',
           appName: 'ton-anvil-wallet',
-          appVersion: '0.1.0',
+          appVersion: APP_VERSION,
           maxProtocolVersion: 2,
-          features: [
-            'SendTransaction',
-            { name: 'SendTransaction', maxMessages: 4 },
-            { name: 'SignData', types: ['text', 'binary', 'cell'] },
-          ],
+          features: buildDeviceFeatures(wallet),
         },
       },
     };
@@ -455,6 +465,7 @@ export class LocalTonConnectBridge {
         dappClientId: 'injected',
         walletClientId: 'injected',
         walletIndex: rpc.walletIndex ?? this.activeWalletIndex,
+        validUntil: payload.valid_until,
         messages: payload.messages ?? [],
         sendResponse: async () => {},
       });
@@ -506,6 +517,7 @@ export class LocalTonConnectBridge {
 
     if (rpc.method === 'sendTransaction') {
       const payload = JSON.parse(rpc.params[0] ?? '{}') as {
+        valid_until?: number;
         messages?: TonConnectTxMessage[];
       };
       void this.processSendTransaction({
@@ -513,6 +525,7 @@ export class LocalTonConnectBridge {
         dappClientId: session.dappClientId,
         walletClientId: session.walletClientId,
         walletIndex: session.walletIndex,
+        validUntil: payload.valid_until,
         messages: payload.messages ?? [],
         sendResponse,
       });
@@ -540,13 +553,21 @@ export class LocalTonConnectBridge {
   }
 
   private convertMessages(messages: TonConnectTxMessage[]): OutgoingWalletMessage[] {
-    return messages.map((m) => ({
-      to: Address.parse(m.address),
-      value: BigInt(m.amount),
-      body: m.payload ? Cell.fromBase64(m.payload) : undefined,
-      stateInit: parseStateInit(m.stateInit),
-      bounce: false,
-    }));
+    return messages.map((m) => {
+      let bounce = true;
+      try {
+        bounce = Address.parseFriendly(m.address).isBounceable;
+      } catch {
+        bounce = true;
+      }
+      return {
+        to: Address.parse(m.address),
+        value: BigInt(m.amount),
+        body: m.payload ? Cell.fromBase64(m.payload) : undefined,
+        stateInit: parseStateInit(m.stateInit),
+        bounce,
+      };
+    });
   }
 
   private async previewMessages(
@@ -588,9 +609,23 @@ export class LocalTonConnectBridge {
     dappClientId: string;
     walletClientId: string;
     walletIndex: number;
+    validUntil?: number;
     messages: TonConnectTxMessage[];
     sendResponse: (resp: unknown) => Promise<void>;
   }): Promise<unknown> {
+    if (
+      ctx.validUntil !== undefined &&
+      Number.isFinite(ctx.validUntil) &&
+      ctx.validUntil < this.engine.getNow()
+    ) {
+      const resp = {
+        id: ctx.rpcId,
+        error: { code: 400, message: 'Transaction expired (valid_until is in the past)' },
+      };
+      await ctx.sendResponse(resp);
+      return resp;
+    }
+
     const preview = await this.previewMessages(ctx.walletIndex, ctx.messages);
     const reqId = `tc_req_${this.reqCounter++}`;
     const record: PendingTonConnectRequest = {
@@ -800,6 +835,9 @@ export class LocalTonConnectBridge {
   // Drop-in browser script registering window.tonAnvilWallet.tonconnect (official JS Bridge spec).
   buildInjectedBridgeScript(baseUrl: string): string {
     const safeUrl = JSON.stringify(baseUrl);
+    const activeWallet = this.getActiveWallet();
+    const safeVersion = JSON.stringify(APP_VERSION);
+    const safeFeatures = JSON.stringify(buildDeviceFeatures(activeWallet));
     return `(function() {
   var BASE = ${safeUrl};
   var listeners = [];
@@ -808,9 +846,9 @@ export class LocalTonConnectBridge {
     deviceInfo: {
       platform: 'linux',
       appName: 'ton-anvil-wallet',
-      appVersion: '0.2.0',
+      appVersion: ${safeVersion},
       maxProtocolVersion: 2,
-      features: ['SendTransaction', { name: 'SendTransaction', maxMessages: 4 }]
+      features: ${safeFeatures}
     },
     walletInfo: {
       name: 'TON Anvil Wallet',
@@ -836,6 +874,9 @@ export class LocalTonConnectBridge {
       return bridge.connect(2, { items: [{ name: 'ton_addr' }] });
     },
     send: function(message) {
+      if (message && message.method === 'disconnect') {
+        lastEvent = null;
+      }
       return fetch(BASE + '/tonconnect/injected/rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

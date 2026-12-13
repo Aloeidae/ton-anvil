@@ -1,7 +1,7 @@
-import { Address, toNano } from '@ton/core';
+import { Address, toNano, type TupleItem } from '@ton/core';
 import { TonAnvilServer } from '../server.js';
 import { generateTelegramInitData } from '../tonconnect/bridge.js';
-import type { NextFaultRule, SeededWallet, TonAnvilOptions } from '../types.js';
+import type { GetMethodExecution, NextFaultRule, SeededWallet, TonAnvilOptions } from '../types.js';
 
 export { generateTelegramInitData };
 
@@ -17,9 +17,14 @@ export interface TonAnvilTestHarness {
   fund(address: Address | string, amountTon: number | string): Promise<void>;
   snapshot(): string;
   revert(snapshotId: string): Promise<boolean>;
+  reset(): Promise<void>;
+  exportSnapshot(): string;
+  importSnapshot(json: string): Promise<void>;
   increaseTime(seconds: number): number;
   setTime(unixSeconds: number): number;
+  setBlockTime(ms: number): number;
   setNextFault(rule: NextFaultRule | null): NextFaultRule | null;
+  runGetMethod(address: Address | string, method: string, stack?: TupleItem[]): Promise<GetMethodExecution>;
   setAutoApprove(enabled: boolean): void;
   selectWallet(index: number): SeededWallet;
   approveNext(): void;
@@ -57,7 +62,9 @@ export async function startTonAnvil(opts: TonAnvilOptions = {}): Promise<TonAnvi
     tonapiUrl: server.tonapiUrl,
     bridgeUrl: server.bridgeUrl,
     manifestUrl: server.manifestUrl,
-    wallets: server.engine.getWallets(),
+    get wallets() {
+      return server.engine.getWallets();
+    },
 
     async fund(address, amountTon) {
       const addr = typeof address === 'string' ? Address.parse(address) : address;
@@ -72,6 +79,18 @@ export async function startTonAnvil(opts: TonAnvilOptions = {}): Promise<TonAnvi
       return server.engine.revert(snapshotId);
     },
 
+    reset() {
+      return server.engine.reset();
+    },
+
+    exportSnapshot() {
+      return server.engine.exportSnapshot();
+    },
+
+    importSnapshot(json) {
+      return server.engine.importSnapshot(json);
+    },
+
     increaseTime(seconds) {
       return server.engine.increaseTime(seconds);
     },
@@ -80,8 +99,17 @@ export async function startTonAnvil(opts: TonAnvilOptions = {}): Promise<TonAnvi
       return server.engine.setTime(unixSeconds);
     },
 
+    setBlockTime(ms) {
+      return server.engine.setBlockTime(ms);
+    },
+
     setNextFault(rule) {
       return server.engine.setNextFault(rule);
+    },
+
+    runGetMethod(address, method, stack = []) {
+      const addr = typeof address === 'string' ? Address.parse(address) : address;
+      return server.engine.runGetMethod(addr, method, stack);
     },
 
     setAutoApprove(enabled) {

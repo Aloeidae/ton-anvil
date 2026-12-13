@@ -40,11 +40,12 @@ describe('Real TEP-74 Jettons, TEP-62 NFTs, Fork Cache, and Upstream Sync', () =
       assert.equal(methodRes.status, 200);
       const methodJson = (await methodRes.json()) as {
         success: boolean;
-        stack: Array<{ type: string; cell?: string }>;
+        stack: Array<{ type: string; cell?: string; slice?: string }>;
       };
       assert.equal(methodJson.success, true);
-      assert.ok(methodJson.stack[0]?.cell);
-      const computedAliceJw = Cell.fromBoc(Buffer.from(methodJson.stack[0].cell, 'hex'))[0]
+      assert.equal(methodJson.stack[0]?.type, 'slice');
+      assert.ok(methodJson.stack[0]?.slice);
+      const computedAliceJw = Cell.fromBoc(Buffer.from(methodJson.stack[0].slice, 'hex'))[0]
         .beginParse()
         .loadAddress();
       assert.equal(computedAliceJw.toRawString(), aliceJw.walletAddress);

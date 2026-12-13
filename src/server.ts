@@ -32,6 +32,14 @@ async function readBodyText(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+function isClientError(err: unknown): boolean {
+  if (err instanceof SyntaxError) return true;
+  if (!(err instanceof Error)) return false;
+  return /unknown address|invalid address|invalid checksum|invalid friendly|invalid length|invalid boc|cannot convert|missing |unsupported |out of range|not a valid|expired/i.test(
+    err.message,
+  );
+}
+
 async function readBodyJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   const raw = (await readBodyText(req)).trim();
   if (!raw) return {};
@@ -351,7 +359,7 @@ export class TonAnvilServer {
       sendJson(res, 404, { ok: false, error: `Not found: ${method} ${pathname}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      sendJson(res, 500, { ok: false, error: msg });
+      sendJson(res, isClientError(err) ? 400 : 500, { ok: false, error: msg });
     }
   }
 }

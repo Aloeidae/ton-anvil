@@ -335,7 +335,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       font-weight: 600;
     }
 
-    input {
+    input, select {
       background: var(--surface);
       color: var(--text);
       border: 1px solid var(--border);
@@ -347,7 +347,12 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       transition: border-color 0.12s ease, box-shadow 0.12s ease;
     }
 
-    input:focus {
+    select.sm {
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+
+    input:focus, select:focus {
       border-color: var(--accent);
       box-shadow: 0 0 0 2px var(--accent-subtle);
     }
@@ -759,7 +764,10 @@ export function renderWorkbenchHtml(baseUrl: string): string {
         <button class="sm" onclick="devCall('anvil_increaseTime', { seconds: 86400 })">+1d</button>
         <button class="sm" onclick="takeSnapshot()">Snapshot</button>
         <button class="sm" id="revert-btn" onclick="revertSnapshot()" disabled>Revert</button>
-        <button class="sm danger" onclick="devCall('anvil_reset', {})">Reset Chain</button>
+        <button class="sm" onclick="exportSnapshotFile()">Export</button>
+        <button class="sm" onclick="document.getElementById('import-snap-input').click()">Import</button>
+        <input type="file" id="import-snap-input" accept=".json,application/json" style="display:none;" onchange="handleImportSnapshot(this)" />
+        <button class="sm danger" onclick="resetChain()">Reset Chain</button>
       </div>
     </div>
   </nav>
@@ -795,13 +803,20 @@ export function renderWorkbenchHtml(baseUrl: string): string {
           <section class="panel">
             <div class="panel-head">
               <h2 class="panel-title">Local Seeded Wallets</h2>
-              <span class="panel-meta">Active wallet signs TonConnect requests</span>
+              <div class="row" style="gap:6px;">
+                <select id="new-wallet-ver" class="sm" aria-label="New wallet version">
+                  <option value="v4r2">v4r2</option>
+                  <option value="v5r1">v5r1</option>
+                </select>
+                <button class="sm" onclick="createNewWallet()">+ Wallet</button>
+              </div>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
                     <th>#</th>
+                    <th>Version</th>
                     <th>Address</th>
                     <th>Balance</th>
                     <th>Actions</th>
@@ -915,18 +930,11 @@ export function renderWorkbenchHtml(baseUrl: string): string {
             </div>
             <div id="inspect-meta" class="kv-grid" style="display:none;"></div>
             <div class="row">
-              <input id="inspect-method" style="flex: 1; min-width: 150px;" placeholder="Getter name (e.g. get_mint_info, seqno)" value="get_mint_info" />
+              <input id="inspect-method" style="flex: 1; min-width: 150px;" placeholder="Getter name (e.g. get_jetton_data, seqno)" />
               <input id="inspect-args" style="flex: 1; min-width: 120px;" placeholder="Args (optional, comma-separated)" />
               <button class="primary" onclick="runContractGetter()">Run Getter</button>
             </div>
-            <div class="row" id="quick-getters">
-              <span class="muted" style="font-size:12px;">Quick:</span>
-              <button class="sm" data-getter="get_mint_info">get_mint_info</button>
-              <button class="sm" data-getter="get_collection_data">get_collection_data</button>
-              <button class="sm" data-getter="get_nft_data">get_nft_data</button>
-              <button class="sm" data-getter="get_jetton_data">get_jetton_data</button>
-              <button class="sm" data-getter="seqno">seqno</button>
-            </div>
+            <div class="row" id="quick-getters"></div>
             <pre id="inspect-output" class="mono" style="display:none;"></pre>
           </div>
         </section>
@@ -1026,10 +1034,12 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     const BASE = ${safeBase};
     let lastSnapshotId = null;
     let currentAuto = false;
+    let currentSeqno = 1;
     let activeAccountRaw = null;
     let expandedTraces = new Set();
     let latestContracts = [];
     let toastTimer = null;
+    const DEFAULT_QUICK_GETTERS = ['get_jetton_data', 'get_wallet_data', 'get_collection_data', 'get_nft_data', 'seqno'];
 
     function showToast(msg) {
       const el = document.getElementById('toast');
@@ -1132,52 +1142,138 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       ).join('');
     }
 
+    function renderQuickGetters(methods) {
+      const list = (Array.isArray(methods) && methods.length > 0) ? methods : DEFAULT_QUICK_GETTERS;
+      const el = document.getElementById('quick-getters');
+      el.innerHTML =
+        '<span class="muted" style="font-size:12px;">Quick:</span>' +
+        list.map((m) => '<button class="sm" data-getter="' + escapeHtml(m) + '">' + escapeHtml(m) + '</button>').join('');
+    }
+
     async function devCall(method, params) {
-      const res = await fetch('/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: 'ui', jsonrpc: '2.0', method, params })
-      });
-      const data = await res.json();
-      if (method !== 'anvil_runGetMethod') {
+      let res;
+      let data;
+      try {
+        res = await fetch('/rpc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'ui', jsonrpc: '2.0', method, params })
+        });
+        data = await res.json();
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        showToast('Error: ' + msg);
+        throw err;
+      }
+      if (!res.ok || data.ok === false || data.error) {
+        const errMsg = data && data.error ? String(data.error) : ('HTTP ' + res.status);
+        showToast('Error: ' + errMsg);
+        throw new Error(errMsg);
+      }
+      if (method !== 'anvil_runGetMethod' && method !== 'anvil_exportSnapshot') {
         await refresh();
       }
       return data.result;
     }
 
     async function setBlockTime(ms) {
-      await devCall('anvil_setBlockTime', { ms });
-      showToast(ms === 0 ? 'Latency: Instant' : 'Latency: ' + (ms / 1000) + 's');
+      try {
+        await devCall('anvil_setBlockTime', { ms });
+        showToast(ms === 0 ? 'Latency: Instant' : 'Latency: ' + (ms / 1000) + 's');
+      } catch (_) {}
     }
 
     async function takeSnapshot() {
-      const out = await devCall('anvil_snapshot', {});
-      if (out && out.snapshotId) {
-        lastSnapshotId = out.snapshotId;
-        const btn = document.getElementById('revert-btn');
-        btn.disabled = false;
-        btn.textContent = 'Revert (' + lastSnapshotId + ')';
-        showToast('Saved snapshot ' + lastSnapshotId);
-      }
+      try {
+        const out = await devCall('anvil_snapshot', {});
+        if (out && out.snapshotId) {
+          lastSnapshotId = out.snapshotId;
+          const btn = document.getElementById('revert-btn');
+          btn.disabled = false;
+          btn.textContent = 'Revert (' + lastSnapshotId + ')';
+          showToast('Saved snapshot ' + lastSnapshotId);
+        }
+      } catch (_) {}
     }
 
     async function revertSnapshot() {
       if (!lastSnapshotId) return;
-      await devCall('anvil_revert', { snapshotId: lastSnapshotId });
-      showToast('Reverted to ' + lastSnapshotId);
+      try {
+        await devCall('anvil_revert', { snapshotId: lastSnapshotId });
+        showToast('Reverted to ' + lastSnapshotId);
+      } catch (_) {}
+    }
+
+    async function resetChain() {
+      try {
+        await devCall('anvil_reset', {});
+        showToast('Chain reset');
+      } catch (_) {}
+    }
+
+    async function exportSnapshotFile() {
+      try {
+        const out = await devCall('anvil_exportSnapshot', {});
+        if (!out || typeof out.snapshot !== 'string') return;
+        const blob = new Blob([out.snapshot], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'ton-anvil-snapshot-' + currentSeqno + '.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showToast('Exported snapshot JSON');
+      } catch (_) {}
+    }
+
+    async function handleImportSnapshot(input) {
+      const file = input && input.files && input.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        await devCall('anvil_importSnapshot', { snapshot: text });
+        showToast('Imported snapshot');
+      } catch (_) {
+      } finally {
+        input.value = '';
+      }
+    }
+
+    async function createNewWallet() {
+      const sel = document.getElementById('new-wallet-ver');
+      const version = sel ? sel.value : 'v4r2';
+      try {
+        const w = await devCall('anvil_createWallet', { version });
+        if (w) showToast('Created Wallet #' + w.index + ' (' + w.version + ')');
+      } catch (_) {}
+    }
+
+    async function renameContract(address, currentLabel) {
+      const next = window.prompt('Enter contract label:', currentLabel || '');
+      if (!next || !next.trim()) return;
+      try {
+        await devCall('anvil_labelContract', { address, label: next.trim() });
+        showToast('Updated contract label');
+      } catch (_) {}
     }
 
     async function toggleAutoApprove() {
-      await devCall('anvil_setAutoApprove', { enabled: !currentAuto });
-      showToast(!currentAuto ? 'Auto-Approve enabled' : 'Auto-Approve disabled');
+      try {
+        await devCall('anvil_setAutoApprove', { enabled: !currentAuto });
+        showToast(currentAuto ? 'Auto-Approve enabled' : 'Auto-Approve disabled');
+      } catch (_) {}
     }
 
     async function fundCustom() {
       const address = document.getElementById('faucet-addr').value.trim();
       const amountTon = document.getElementById('faucet-ton').value.trim() || '100';
       if (!address) return;
-      await devCall('anvil_fund', { address, amountTon });
-      showToast('Funded ' + amountTon + ' TON');
+      try {
+        await devCall('anvil_fund', { address, amountTon });
+        showToast('Funded ' + amountTon + ' TON');
+      } catch (_) {}
     }
 
     async function connectTcLink() {
@@ -1189,6 +1285,10 @@ export function renderWorkbenchHtml(baseUrl: string): string {
         body: JSON.stringify({ universalLink })
       });
       const out = await res.json();
+      if (!res.ok || out.ok === false) {
+        showToast('Error: ' + (out.error || ('HTTP ' + res.status)));
+        return;
+      }
       showToolOutput(out);
       document.getElementById('tc-link').value = '';
       showToast('Paired external app');
@@ -1206,8 +1306,13 @@ export function renderWorkbenchHtml(baseUrl: string): string {
           '<span class="muted">Status</span><span class="mono">' + escapeHtml(rec.status) + '</span>' +
           '<span class="muted">Balance</span><span class="num">' + (Number(rec.balance) / 1e9).toFixed(4) + ' TON</span>' +
           '<span class="muted">Code Hash</span><span class="mono">' + escapeHtml(shortAddr(rec.codeHash || 'none')) + '</span>';
+        renderQuickGetters(rec.getMethods || []);
+        if (rec.getMethods && rec.getMethods.length > 0) {
+          document.getElementById('inspect-method').value = rec.getMethods[0];
+        }
       } else {
         metaEl.style.display = 'none';
+        renderQuickGetters([]);
       }
       switchTab('contracts');
     }
@@ -1231,6 +1336,10 @@ export function renderWorkbenchHtml(baseUrl: string): string {
           body: JSON.stringify({ id: 'inspect', jsonrpc: '2.0', method: 'anvil_runGetMethod', params: { address, method, args } })
         });
         const data = await res.json();
+        if (!res.ok || data.ok === false) {
+          outEl.textContent = 'Error: ' + (data.error || ('HTTP ' + res.status));
+          return;
+        }
         outEl.textContent = JSON.stringify(data.result ?? data, null, 2);
       } catch (err) {
         outEl.textContent = 'Error: ' + (err && err.message ? err.message : String(err));
@@ -1238,45 +1347,53 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     }
 
     async function deployAndMintUsdt() {
-      const master = await devCall('anvil_deployMockJetton', { name: 'Mock USD Tether', symbol: 'mUSDT', decimals: 6 });
-      if (master && master.address && activeAccountRaw) {
-        const wallet = await devCall('anvil_mintJetton', {
-          masterAddress: master.address,
-          recipient: activeAccountRaw,
-          amount: '1000000000'
-        });
-        showToolOutput({ master, mintedWallet: wallet });
-        showToast('Minted 1000 mUSDT');
-        return;
-      }
-      showToolOutput(master);
+      try {
+        const master = await devCall('anvil_deployMockJetton', { name: 'Mock USD Tether', symbol: 'mUSDT', decimals: 6 });
+        if (master && master.address && activeAccountRaw) {
+          const wallet = await devCall('anvil_mintJetton', {
+            masterAddress: master.address,
+            recipient: activeAccountRaw,
+            amount: '1000000000'
+          });
+          showToolOutput({ master, mintedWallet: wallet });
+          showToast('Minted 1000 mUSDT');
+          return;
+        }
+        showToolOutput(master);
+      } catch (_) {}
     }
 
     async function deployAndMintNft() {
-      const col = await devCall('anvil_deployMockNftCollection', { name: 'TON Anvil Pass' });
-      if (col && col.address && activeAccountRaw) {
-        const item = await devCall('anvil_mintNft', {
-          collectionAddress: col.address,
-          owner: activeAccountRaw,
-          name: 'Anvil Pass #0'
-        });
-        showToolOutput({ collection: col, mintedItem: item });
-        showToast('Minted Test NFT');
-        return;
-      }
-      showToolOutput(col);
+      try {
+        const col = await devCall('anvil_deployMockNftCollection', { name: 'TON Anvil Pass' });
+        if (col && col.address && activeAccountRaw) {
+          const item = await devCall('anvil_mintNft', {
+            collectionAddress: col.address,
+            owner: activeAccountRaw,
+            name: 'Anvil Pass #0'
+          });
+          showToolOutput({ collection: col, mintedItem: item });
+          showToast('Minted Test NFT');
+          return;
+        }
+        showToolOutput(col);
+      } catch (_) {}
     }
 
     async function setFault(kind) {
-      const out = await devCall('anvil_setNextFault', kind ? { kind } : {});
-      showToolOutput(out);
-      showToast(kind ? 'Fault armed: ' + kind : 'Fault cleared');
+      try {
+        const out = await devCall('anvil_setNextFault', kind ? { kind } : {});
+        showToolOutput(out);
+        showToast(kind ? 'Fault armed: ' + kind : 'Fault cleared');
+      } catch (_) {}
     }
 
     async function genTmaInit() {
-      const out = await devCall('anvil_generateTmaInitData', {});
-      showToolOutput(out);
-      showToast('Generated signed TMA initData');
+      try {
+        const out = await devCall('anvil_generateTmaInitData', {});
+        showToolOutput(out);
+        showToast('Generated signed TMA initData');
+      } catch (_) {}
     }
 
     function showToolOutput(obj) {
@@ -1307,6 +1424,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       if (!s) return;
 
       currentAuto = !!s.autoApprove;
+      currentSeqno = Number(s.seqno || 1);
       const activeAcc = (s.accounts || []).find((a) => a.active) || (s.accounts || [])[0];
       activeAccountRaw = activeAcc ? activeAcc.rawAddress : null;
       latestContracts = s.contracts || [];
@@ -1352,6 +1470,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
           : '<button class="sm" data-select-wallet="' + a.index + '">Use</button>';
         return '<tr class="' + (a.active ? 'active-row' : '') + '">' +
           '<td class="num">' + a.index + '</td>' +
+          '<td class="mono muted">' + escapeHtml(a.version || 'v4r2') + '</td>' +
           '<td class="mono" title="' + escapeHtml(a.friendlyAddress) + '">' +
             escapeHtml(shortAddr(a.friendlyAddress)) +
             ' <button class="ghost sm" data-copy="' + escapeHtml(a.friendlyAddress) + '" data-label="Copied address">Copy</button>' +
@@ -1378,12 +1497,19 @@ export function renderWorkbenchHtml(baseUrl: string): string {
               ' <button class="ghost sm" data-copy="' + escapeHtml(c.friendlyAddress) + '" data-label="Copied contract address">Copy</button>' +
             '</td>' +
             '<td class="num">' + ton + ' TON</td>' +
-            '<td><button class="sm" data-inspect-addr="' + escapeHtml(c.friendlyAddress) + '">Inspect</button></td>' +
+            '<td><div class="row" style="gap:6px;">' +
+              '<button class="sm" data-inspect-addr="' + escapeHtml(c.friendlyAddress) + '">Inspect</button>' +
+              '<button class="ghost sm" data-rename-addr="' + escapeHtml(c.rawAddress) + '" data-rename-label="' + escapeHtml(c.label || '') + '">Rename</button>' +
+            '</div></td>' +
             '</tr>';
         }).join('');
         const inspectInput = document.getElementById('inspect-addr');
         if (!inspectInput.value && latestContracts[0]) {
           inspectInput.value = latestContracts[0].friendlyAddress;
+          renderQuickGetters(latestContracts[0].getMethods || []);
+          if (!document.getElementById('inspect-method').value && latestContracts[0].getMethods && latestContracts[0].getMethods.length > 0) {
+            document.getElementById('inspect-method').value = latestContracts[0].getMethods[0];
+          }
         }
       }
 
@@ -1478,17 +1604,19 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       if (btn.hasAttribute('data-copy')) {
         copyText(btn.getAttribute('data-copy') || '', btn.getAttribute('data-label') || 'Copied');
       } else if (btn.hasAttribute('data-select-wallet')) {
-        devCall('anvil_selectWallet', { index: Number(btn.getAttribute('data-select-wallet')) });
+        devCall('anvil_selectWallet', { index: Number(btn.getAttribute('data-select-wallet')) }).catch(() => {});
       } else if (btn.hasAttribute('data-fund-addr')) {
-        devCall('anvil_fund', { address: btn.getAttribute('data-fund-addr'), amountTon: 100 });
+        devCall('anvil_fund', { address: btn.getAttribute('data-fund-addr'), amountTon: 100 }).catch(() => {});
       } else if (btn.hasAttribute('data-approve-req')) {
-        devCall('anvil_approveRequest', { id: btn.getAttribute('data-approve-req') });
+        devCall('anvil_approveRequest', { id: btn.getAttribute('data-approve-req') }).catch(() => {});
       } else if (btn.hasAttribute('data-reject-req')) {
-        devCall('anvil_rejectRequest', { id: btn.getAttribute('data-reject-req') });
+        devCall('anvil_rejectRequest', { id: btn.getAttribute('data-reject-req') }).catch(() => {});
       } else if (btn.hasAttribute('data-trace-id')) {
         toggleTrace(btn.getAttribute('data-trace-id'));
       } else if (btn.hasAttribute('data-inspect-addr')) {
         selectContractForInspect(btn.getAttribute('data-inspect-addr') || '');
+      } else if (btn.hasAttribute('data-rename-addr')) {
+        renameContract(btn.getAttribute('data-rename-addr') || '', btn.getAttribute('data-rename-label') || '');
       } else if (btn.hasAttribute('data-getter')) {
         document.getElementById('inspect-method').value = btn.getAttribute('data-getter') || '';
         runContractGetter();
@@ -1510,6 +1638,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     }
 
     initStaticContent();
+    renderQuickGetters([]);
     refresh();
     connectLiveEvents();
     setInterval(refresh, 10000);

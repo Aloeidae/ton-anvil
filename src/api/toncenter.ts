@@ -1,4 +1,5 @@
-import { Address, Cell, type TupleItem } from '@ton/core';
+import { Address, beginCell, Cell, external, storeMessage, type TupleItem } from '@ton/core';
+import { formatTvmHex, parseTvmInt } from '../engine/tvm-int.js';
 import type {
   AccountSnapshot,
   ChainEngine,
@@ -23,11 +24,42 @@ function mapStateV2(status: AccountSnapshot['status']): 'active' | 'uninitialize
   return 'uninitialized';
 }
 
+function formatToncenterTupleEntry(item: TupleItem): unknown {
+  switch (item.type) {
+    case 'int':
+      return {
+        '@type': 'tvm.stackEntryNumber',
+        number: { '@type': 'tvm.numberDecimal', number: item.value.toString() },
+      };
+    case 'cell':
+    case 'builder':
+      return {
+        '@type': 'tvm.stackEntryCell',
+        cell: { '@type': 'tvm.cell', bytes: item.cell.toBoc().toString('base64') },
+      };
+    case 'slice':
+      return {
+        '@type': 'tvm.stackEntrySlice',
+        slice: { '@type': 'tvm.slice', bytes: item.cell.toBoc().toString('base64') },
+      };
+    case 'tuple':
+      return {
+        '@type': 'tvm.stackEntryTuple',
+        tuple: { '@type': 'tvm.tuple', elements: item.items.map(formatToncenterTupleEntry) },
+      };
+    default:
+      return {
+        '@type': 'tvm.stackEntryList',
+        list: { '@type': 'tvm.list', elements: [] },
+      };
+  }
+}
+
 function formatToncenterStack(stack: TupleItem[]): unknown[] {
   return stack.map((item) => {
     switch (item.type) {
       case 'int':
-        return ['num', `0x${item.value.toString(16)}`];
+        return ['num', formatTvmHex(item.value)];
       case 'nan':
         return ['nan', 'NaN'];
       case 'null':
@@ -57,9 +89,32 @@ function formatToncenterStack(stack: TupleItem[]): unknown[] {
           },
         ];
       case 'tuple':
-        return ['tuple', { elements: formatToncenterStack(item.items) }];
+        return ['tuple', { '@type': 'tvm.tuple', elements: item.items.map(formatToncenterTupleEntry) }];
       default:
         return ['null', null];
+    }
+  });
+}
+
+function formatToncenterV3Stack(stack: TupleItem[]): unknown[] {
+  return stack.map((item) => {
+    switch (item.type) {
+      case 'int':
+        return { type: 'num', value: formatTvmHex(item.value) };
+      case 'nan':
+        return { type: 'nan', value: 'NaN' };
+      case 'null':
+        return { type: 'null', value: null };
+      case 'cell':
+        return { type: 'cell', value: item.cell.toBoc().toString('base64') };
+      case 'slice':
+        return { type: 'slice', value: item.cell.toBoc().toString('base64') };
+      case 'builder':
+        return { type: 'builder', value: item.cell.toBoc().toString('base64') };
+      case 'tuple':
+        return { type: 'tuple', value: formatToncenterV3Stack(item.items) };
+      default:
+        return { type: 'null', value: null };
     }
   });
 }
@@ -68,11 +123,20 @@ export function parseToncenterStack(raw: unknown): TupleItem[] {
   if (!Array.isArray(raw)) return [];
   const items: TupleItem[] = [];
   for (const entry of raw) {
-    if (!Array.isArray(entry) || entry.length < 1) continue;
-    const kind = String(entry[0]);
-    const val = entry[1];
+    let kind: string;
+    let val: unknown;
+    if (Array.isArray(entry) && entry.length >= 1) {
+      kind = String(entry[0]);
+      val = entry[1];
+    } else if (typeof entry === 'object' && entry !== null && 'type' in entry) {
+      const obj = entry as { type?: unknown; value?: unknown };
+      kind = String(obj.type ?? '');
+      val = obj.value;
+    } else {
+      continue;
+    }
     if (kind === 'num' || kind === 'int') {
-      items.push({ type: 'int', value: BigInt(String(val)) });
+      items.push({ type: 'int', value: parseTvmInt(String(val)) });
     } else if (kind === 'tvm.Cell' || kind === 'cell') {
       const b64 = typeof val === 'string' ? val : String((val as { bytes?: string })?.bytes ?? '');
       items.push({ type: 'cell', cell: Cell.fromBase64(b64) });
@@ -82,6 +146,8 @@ export function parseToncenterStack(raw: unknown): TupleItem[] {
     } else if (kind === 'tvm.Builder' || kind === 'builder') {
       const b64 = typeof val === 'string' ? val : String((val as { bytes?: string })?.bytes ?? '');
       items.push({ type: 'builder', cell: Cell.fromBase64(b64) });
+    } else if (kind === 'nan') {
+      items.push({ type: 'nan' });
     } else if (kind === 'null') {
       items.push({ type: 'null' });
     }
@@ -225,35 +291,86 @@ export async function handleToncenterV2Method(
     case 'getTransactions': {
       const addr = Address.parse(String(params.address ?? ''));
       const limit = Number(params.limit ?? 10);
-      const ltParam = params.lt ? BigInt(String(params.lt)) : undefined;
-      let txs = engine.getTransactions({ address: addr.toRawString(), limit: Math.max(limit, 50) });
-      if (ltParam !== undefined) {
+      const ltParam = params.lt !== undefined && params.lt !== '' ? BigInt(String(params.lt)) : undefined;
+      const toLtParam = params.to_lt !== undefined && params.to_lt !== '' ? BigInt(String(params.to_lt)) : undefined;
+      const hashParam = params.hash ? String(params.hash).trim() : undefined;
+      let txs = engine.getTransactions({ address: addr.toRawString(), limit: Math.max(limit * 4, 200) });
+      if (hashParam) {
+        const hashLower = hashParam.toLowerCase();
+        const hashFromB64 = /^[0-9a-fA-F]{64}$/.test(hashParam)
+          ? hashLower
+          : Buffer.from(hashParam, 'base64').toString('hex');
+        const idx = txs.findIndex(
+          (t) =>
+            (t.hash === hashLower || t.hash === hashFromB64 || t.hashBase64 === hashParam) &&
+            (ltParam === undefined || t.lt === ltParam),
+        );
+        if (idx >= 0) {
+          txs = txs.slice(idx);
+        } else if (ltParam !== undefined) {
+          txs = txs.filter((t) => t.lt <= ltParam);
+        } else {
+          txs = [];
+        }
+      } else if (ltParam !== undefined) {
         txs = txs.filter((t) => t.lt <= ltParam);
+      }
+      if (toLtParam !== undefined) {
+        txs = txs.filter((t) => t.lt > toLtParam);
       }
       return txs.slice(0, limit).map((t) => formatTransactionV2(t, testOnly));
     }
 
     case 'estimateFee': {
       const bodyB64 = String(params.body ?? '');
-      let totalFee = 12_000_000;
+      const initCodeB64 = String(params.init_code ?? '');
+      const initDataB64 = String(params.init_data ?? '');
+      const addrStr = String(params.address ?? '').trim();
+      let inFwdFee = 2_400_000;
+      let storageFee = 1_200_000;
+      let gasFee = 7_200_000;
+      let fwdFee = 1_200_000;
       if (bodyB64) {
         try {
-          const emu = await engine.emulateExternalMessage(Buffer.from(bodyB64, 'base64'));
-          if (emu.totalFees > 0n) {
-            totalFee = Number(emu.totalFees);
+          let emuBoc: Buffer;
+          if (addrStr) {
+            const to = Address.parse(addrStr);
+            const bodyCell = Cell.fromBase64(bodyB64);
+            const code = initCodeB64 ? Cell.fromBase64(initCodeB64) : undefined;
+            const data = initDataB64 ? Cell.fromBase64(initDataB64) : undefined;
+            const extMsg = external({
+              to,
+              init: code || data ? { code, data } : undefined,
+              body: bodyCell,
+            });
+            emuBoc = beginCell().store(storeMessage(extMsg)).endCell().toBoc();
+          } else {
+            emuBoc = Buffer.from(bodyB64, 'base64');
+          }
+          const emu = await engine.emulateExternalMessage(emuBoc);
+          const rootTx = emu.trace.transactions[0];
+          if (rootTx && emu.totalFees > 0n) {
+            storageFee = Number(rootTx.storageFee);
+            gasFee = Number(rootTx.computeFee);
+            fwdFee = Number(rootTx.actionFee);
+            inFwdFee = Number(rootTx.inMsg?.importFee ?? 0n);
+            const sum = inFwdFee + storageFee + gasFee + fwdFee;
+            if (sum < Number(emu.totalFees)) {
+              fwdFee += Number(emu.totalFees) - sum;
+            }
           }
         } catch {
-          // Fall back to standard estimate when body is not a full external message.
+          // Keep default estimate when body cannot be emulated.
         }
       }
       return {
         '@type': 'query.fees',
         source_fees: {
           '@type': 'fees',
-          in_fwd_fee: Math.floor(totalFee * 0.2),
-          storage_fee: Math.floor(totalFee * 0.1),
-          gas_fee: Math.floor(totalFee * 0.6),
-          fwd_fee: Math.floor(totalFee * 0.1),
+          in_fwd_fee: inFwdFee,
+          storage_fee: storageFee,
+          gas_fee: gasFee,
+          fwd_fee: fwdFee,
         },
         destination_fees: [],
       };
@@ -327,12 +444,32 @@ export async function handleToncenterV2Method(
       return addr.toRawString();
     }
 
-    case 'tryLocateResultTx':
-    case 'tryLocateSourceTx': {
+    case 'tryLocateResultTx': {
       const dest = Address.parse(String(params.destination ?? '')).toRawString();
+      const source = params.source ? Address.parse(String(params.source)).toRawString() : null;
       const createdLt = BigInt(String(params.created_lt ?? '0'));
-      const txs = engine.getTransactions({ address: dest, limit: 100 });
-      const found = txs.find((t) => t.inMsg?.createdLt === createdLt) ?? txs[0];
+      const txs = engine.getTransactions({ address: dest, limit: 200 });
+      const found =
+        txs.find(
+          (t) =>
+            t.inMsg?.createdLt === createdLt &&
+            (!source || t.inMsg.source === source),
+        ) ?? txs.find((t) => t.inMsg?.createdLt === createdLt);
+      if (!found) {
+        throw new Error('Transaction not found');
+      }
+      return formatTransactionV2(found, testOnly);
+    }
+
+    case 'tryLocateSourceTx': {
+      const source = Address.parse(String(params.source ?? '')).toRawString();
+      const dest = params.destination ? Address.parse(String(params.destination)).toRawString() : null;
+      const createdLt = BigInt(String(params.created_lt ?? '0'));
+      const txs = engine.getTransactions({ address: source, limit: 200 });
+      const found =
+        txs.find((t) =>
+          t.outMsgs.some((m) => m.createdLt === createdLt && (!dest || m.destination === dest)),
+        ) ?? txs.find((t) => t.outMsgs.some((m) => m.createdLt === createdLt));
       if (!found) {
         throw new Error('Transaction not found');
       }
@@ -539,7 +676,7 @@ export async function handleToncenterV3Route(
       payload: {
         gas_used: res.gasUsed,
         exit_code: res.exitCode,
-        stack: formatToncenterStack(res.stack),
+        stack: formatToncenterV3Stack(res.stack),
       },
     };
   }
