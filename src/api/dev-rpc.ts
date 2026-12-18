@@ -407,6 +407,10 @@ export async function handleDevMethod(
       return bridge.listPendingRequests();
     }
 
+    case 'anvil_signedTonProofs': {
+      return bridge.listSignedTonProofs();
+    }
+
     case 'anvil_approveRequest': {
       const res = await bridge.approveRequest(
         String(params.id ?? ''),
@@ -491,6 +495,7 @@ export async function handleDevMethod(
         accounts,
         contracts,
         pendingRequests: bridge.listPendingRequests(),
+        signedTonProofs: bridge.listSignedTonProofs(),
         sessions: bridge.listSessions(),
         traces,
         jettons: engine.getJettonMasters(),

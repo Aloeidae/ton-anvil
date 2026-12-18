@@ -281,5 +281,7 @@ export interface TonAnvilOptions {
   autoApprove?: boolean;
   blockTimeMs?: number;
   loadSnapshotPath?: string;
+  dappUrl?: string;
+  printEnv?: boolean;
   quiet?: boolean;
 }

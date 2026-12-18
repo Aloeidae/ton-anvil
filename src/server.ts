@@ -2,6 +2,12 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from 'no
 import type { AddressInfo } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { handleDevMethod } from './api/dev-rpc.js';
+import {
+  IPFS_MAX_FILE_BYTES,
+  IpfsPayloadTooLargeError,
+  LocalIpfsStore,
+  parseMultipartFile,
+} from './api/ipfs.js';
 import { handleTonApiSse, handleTonApiV2Route } from './api/tonapi.js';
 import { handleToncenterV2Method, handleToncenterV3Route } from './api/toncenter.js';
 import { SandboxEngine } from './engine/sandbox-engine.js';
@@ -24,12 +30,22 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   );
 }
 
-async function readBodyText(req: IncomingMessage): Promise<string> {
+async function readBodyBuffer(req: IncomingMessage, maxBytes?: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (maxBytes !== undefined && total > maxBytes) {
+      throw new IpfsPayloadTooLargeError(`Payload exceeds max size of ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
+}
+
+async function readBodyText(req: IncomingMessage): Promise<string> {
+  return (await readBodyBuffer(req)).toString('utf8');
 }
 
 function isClientError(err: unknown): boolean {
@@ -49,6 +65,7 @@ async function readBodyJson(req: IncomingMessage): Promise<Record<string, unknow
 export class TonAnvilServer {
   readonly engine: ChainEngine;
   readonly bridge: LocalTonConnectBridge;
+  readonly ipfs: LocalIpfsStore;
   readonly host: string;
   private server: Server;
   private boundPort: number;
@@ -59,6 +76,7 @@ export class TonAnvilServer {
   private constructor(engine: ChainEngine, bridge: LocalTonConnectBridge, host: string) {
     this.engine = engine;
     this.bridge = bridge;
+    this.ipfs = new LocalIpfsStore();
     this.host = host;
     this.boundPort = 0;
     this.server = http.createServer((req, res) => {
@@ -67,8 +85,12 @@ export class TonAnvilServer {
     this.unsubEngine = this.engine.subscribe((trace) => {
       this.broadcastDevEvent({ kind: 'trace', traceId: trace.traceId });
     });
-    this.unsubBridge = this.bridge.onChange(() => {
-      this.broadcastDevEvent({ kind: 'bridge' });
+    this.unsubBridge = this.bridge.onChange((ev) => {
+      if (ev?.kind === 'ton_proof' && ev.tonProof) {
+        this.broadcastDevEvent({ kind: 'ton_proof', tonProof: ev.tonProof });
+      } else {
+        this.broadcastDevEvent({ kind: 'bridge' });
+      }
     });
   }
 
@@ -94,6 +116,7 @@ export class TonAnvilServer {
 
     const bridge = new LocalTonConnectBridge(engine, {
       autoApprove: opts.autoApprove ?? false,
+      dappUrl: opts.dappUrl,
     });
     const host = opts.host ?? '127.0.0.1';
     const port = opts.port ?? 8081;
@@ -193,8 +216,21 @@ export class TonAnvilServer {
 
       // TonConnect Manifest, Wallets List, Injected Bridge, and HTTP/SSE Bridge
       if (method === 'GET' && pathname === '/tonconnect-manifest.json') {
-        const appUrl = query.get('url') ?? undefined;
-        sendJson(res, 200, this.bridge.buildManifestJson(this.url, appUrl));
+        const headerOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : null;
+        sendJson(
+          res,
+          200,
+          this.bridge.buildManifestJson(this.url, {
+            origin: query.get('origin'),
+            url: query.get('url'),
+            headerOrigin,
+          }),
+        );
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/tonconnect-ui-wallet.json') {
+        sendJson(res, 200, this.bridge.buildUiWalletJson(this.url));
         return;
       }
 
@@ -223,19 +259,23 @@ export class TonAnvilServer {
 
       if (method === 'POST' && pathname === '/tonconnect/connect') {
         const body = await readBodyJson(req);
+        const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
         const out = await this.bridge.connectFromUniversalLink({
           universalLink: body.universalLink ? String(body.universalLink) : undefined,
           dappClientId: body.dappClientId ? String(body.dappClientId) : undefined,
           request: body.request as { manifestUrl?: string; items?: Array<{ name: string; payload?: string }> } | undefined,
           walletIndex: body.walletIndex !== undefined ? Number(body.walletIndex) : undefined,
+          requestOrigin,
         });
         sendJson(res, 200, out);
         return;
       }
 
       if (method === 'GET' && pathname === '/tonconnect/open') {
+        const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
         const out = await this.bridge.connectFromUniversalLink({
           universalLink: parsedUrl.toString(),
+          requestOrigin,
         });
         sendJson(res, 200, out);
         return;
@@ -243,10 +283,12 @@ export class TonAnvilServer {
 
       if (method === 'POST' && pathname === '/tonconnect/injected/connect') {
         const body = await readBodyJson(req);
+        const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
         const out = await this.bridge.handleInjectedConnect({
           manifestUrl: body.manifestUrl ? String(body.manifestUrl) : undefined,
           items: body.items as Array<{ name: string; payload?: string }> | undefined,
           walletIndex: body.walletIndex !== undefined ? Number(body.walletIndex) : undefined,
+          requestOrigin,
         });
         sendJson(res, 200, out);
         return;
@@ -254,13 +296,73 @@ export class TonAnvilServer {
 
       if (method === 'POST' && pathname === '/tonconnect/injected/rpc') {
         const body = await readBodyJson(req);
+        const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
         const out = await this.bridge.handleInjectedRpc({
           id: String(body.id ?? '1'),
           method: String(body.method ?? ''),
           params: Array.isArray(body.params) ? body.params.map(String) : [],
           walletIndex: body.walletIndex !== undefined ? Number(body.walletIndex) : undefined,
+          requestOrigin,
         });
         sendJson(res, 200, out);
+        return;
+      }
+
+      // Built-in local mock IPFS pinning
+      if (method === 'POST' && pathname === '/ipfs/add') {
+        const contentTypeHeader = String(req.headers['content-type'] ?? 'application/octet-stream');
+        const isMultipart = /^multipart\/form-data\b/i.test(contentTypeHeader);
+        const rawBody = await readBodyBuffer(
+          req,
+          isMultipart ? IPFS_MAX_FILE_BYTES + 64 * 1024 : IPFS_MAX_FILE_BYTES,
+        );
+        let data: Buffer;
+        let contentType: string;
+        if (isMultipart) {
+          const parsedPart = parseMultipartFile(rawBody, contentTypeHeader);
+          if (!parsedPart) {
+            sendJson(res, 400, { ok: false, error: 'Missing file part in multipart/form-data upload' });
+            return;
+          }
+          data = parsedPart.data;
+          contentType = parsedPart.contentType;
+        } else {
+          data = rawBody;
+          contentType = contentTypeHeader.split(';')[0]?.trim() || 'application/octet-stream';
+        }
+        if (data.length === 0) {
+          sendJson(res, 400, { ok: false, error: 'Missing IPFS payload body' });
+          return;
+        }
+        const entry = this.ipfs.add(data, contentType);
+        sendJson(res, 200, {
+          cid: entry.cid,
+          url: `${this.url}/ipfs/${entry.cid}`,
+          size: entry.size,
+          contentType: entry.contentType,
+          sha256: entry.sha256,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname.startsWith('/ipfs/')) {
+        const cid = decodeURIComponent(pathname.slice('/ipfs/'.length)).replace(/\/+$/, '');
+        if (!cid || cid.includes('/')) {
+          sendJson(res, 404, { ok: false, error: `IPFS object not found: ${cid}` });
+          return;
+        }
+        const entry = this.ipfs.get(cid);
+        if (!entry) {
+          sendJson(res, 404, { ok: false, error: `IPFS object not found: ${cid}` });
+          return;
+        }
+        setCors(res);
+        res.writeHead(200, {
+          'Content-Type': entry.contentType,
+          'Content-Length': String(entry.size),
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        });
+        res.end(entry.data);
         return;
       }
 
@@ -290,7 +392,7 @@ export class TonAnvilServer {
         const rpcMethod = String(body.method ?? '');
         const rpcParams = (body.params as Record<string, unknown> | undefined) ?? {};
         const result = await handleDevMethod(this.engine, this.bridge, rpcMethod, rpcParams);
-        if (rpcMethod !== 'anvil_stateSummary' && rpcMethod !== 'anvil_accounts' && rpcMethod !== 'anvil_pendingRequests' && rpcMethod !== 'anvil_listContracts' && rpcMethod !== 'anvil_runGetMethod' && rpcMethod !== 'anvil_getBlockTime' && rpcMethod !== 'anvil_getNextFault') {
+        if (rpcMethod !== 'anvil_stateSummary' && rpcMethod !== 'anvil_accounts' && rpcMethod !== 'anvil_pendingRequests' && rpcMethod !== 'anvil_signedTonProofs' && rpcMethod !== 'anvil_listContracts' && rpcMethod !== 'anvil_runGetMethod' && rpcMethod !== 'anvil_getBlockTime' && rpcMethod !== 'anvil_getNextFault') {
           this.broadcastDevEvent({ kind: 'rpc', method: rpcMethod });
         }
         sendJson(res, 200, {
@@ -359,7 +461,8 @@ export class TonAnvilServer {
       sendJson(res, 404, { ok: false, error: `Not found: ${method} ${pathname}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      sendJson(res, isClientError(err) ? 400 : 500, { ok: false, error: msg });
+      const status = err instanceof IpfsPayloadTooLargeError ? 413 : isClientError(err) ? 400 : 500;
+      sendJson(res, status, { ok: false, error: msg });
     }
   }
 }

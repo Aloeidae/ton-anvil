@@ -27,6 +27,34 @@ export interface TonConnectTxMessage {
   stateInit?: string;
 }
 
+export interface SignedTonProofRecord {
+  address: string;
+  domain: string;
+  timestamp: number;
+  payload: string;
+  at: number;
+}
+
+export interface BridgeChangeEvent {
+  kind: 'bridge' | 'ton_proof';
+  tonProof?: SignedTonProofRecord;
+}
+
+export function normalizeHttpUrl(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return undefined;
+    }
+    return parsed.origin + (parsed.pathname === '/' && !parsed.search ? '' : parsed.pathname + parsed.search);
+  } catch {
+    return undefined;
+  }
+}
+
 export interface PendingTonConnectRequest {
   id: string;
   kind: 'connect' | 'sendTransaction' | 'signData';
@@ -151,24 +179,41 @@ export class LocalTonConnectBridge {
   private autoApprove: boolean;
   private nextRule: 'approve' | 'reject' | null = null;
   private nextRejectReason = 'User rejected the transaction';
-  private changeListeners = new Set<() => void>();
+  private defaultDappUrl?: string;
+  private signedTonProofs: SignedTonProofRecord[] = [];
+  private changeListeners = new Set<(event?: BridgeChangeEvent) => void>();
 
-  constructor(engine: ChainEngine, opts?: { autoApprove?: boolean }) {
+  constructor(engine: ChainEngine, opts?: { autoApprove?: boolean; dappUrl?: string }) {
     this.engine = engine;
     this.autoApprove = opts?.autoApprove ?? false;
+    if (opts?.dappUrl) {
+      const normalized = normalizeHttpUrl(opts.dappUrl);
+      if (!normalized) {
+        throw new Error(`Invalid --dapp-url: ${opts.dappUrl} (expected http:// or https:// URL)`);
+      }
+      this.defaultDappUrl = normalized;
+    }
   }
 
-  onChange(listener: () => void): () => void {
+  getDefaultDappUrl(): string | undefined {
+    return this.defaultDappUrl;
+  }
+
+  listSignedTonProofs(): SignedTonProofRecord[] {
+    return [...this.signedTonProofs];
+  }
+
+  onChange(listener: (event?: BridgeChangeEvent) => void): () => void {
     this.changeListeners.add(listener);
     return () => {
       this.changeListeners.delete(listener);
     };
   }
 
-  private emitChange(): void {
+  private emitChange(event: BridgeChangeEvent = { kind: 'bridge' }): void {
     for (const fn of this.changeListeners) {
       try {
-        fn();
+        fn(event);
       } catch {
         // Isolate listener errors.
       }
@@ -335,15 +380,29 @@ export class LocalTonConnectBridge {
 
     const proofReq = items.find((i) => i.name === 'ton_proof');
     if (proofReq && proofReq.payload) {
+      const timestamp = this.engine.getNow();
+      const proof = createTonProof({
+        wallet,
+        domain: dappDomain,
+        payload: proofReq.payload,
+        timestamp,
+      });
       replyItems.push({
         name: 'ton_proof',
-        proof: createTonProof({
-          wallet,
-          domain: dappDomain,
-          payload: proofReq.payload,
-          timestamp: this.engine.getNow(),
-        }),
+        proof,
       });
+      const record: SignedTonProofRecord = {
+        address: wallet.rawAddress,
+        domain: dappDomain,
+        timestamp,
+        payload: proofReq.payload,
+        at: Date.now(),
+      };
+      this.signedTonProofs.unshift(record);
+      if (this.signedTonProofs.length > 25) {
+        this.signedTonProofs.length = 25;
+      }
+      this.emitChange({ kind: 'ton_proof', tonProof: record });
     }
 
     return {
@@ -362,12 +421,39 @@ export class LocalTonConnectBridge {
     };
   }
 
+  private resolveDappDomain(manifestUrl?: string, requestOrigin?: string): string {
+    const validOrigin = normalizeHttpUrl(requestOrigin);
+    if (manifestUrl) {
+      try {
+        const parsed = new URL(manifestUrl);
+        const queryOrigin = normalizeHttpUrl(
+          parsed.searchParams.get('origin') ?? parsed.searchParams.get('url'),
+        );
+        if (queryOrigin) {
+          return new URL(queryOrigin).host;
+        }
+        const isLocalManifest = parsed.pathname === '/tonconnect-manifest.json';
+        if (isLocalManifest) {
+          if (this.defaultDappUrl) return new URL(this.defaultDappUrl).host;
+          if (validOrigin) return new URL(validOrigin).host;
+        }
+        return parsed.host;
+      } catch {
+        // Fall through to configured dApp URL or request origin.
+      }
+    }
+    if (this.defaultDappUrl) return new URL(this.defaultDappUrl).host;
+    if (validOrigin) return new URL(validOrigin).host;
+    return 'localhost';
+  }
+
   // Connects the virtual wallet to a dApp via a tc:// universal link or raw ConnectRequest.
   async connectFromUniversalLink(params: {
     universalLink?: string;
     dappClientId?: string;
     request?: { manifestUrl?: string; items?: Array<{ name: string; payload?: string }> };
     walletIndex?: number;
+    requestOrigin?: string;
   }): Promise<{ walletClientId: string; address: string; connectEvent: unknown }> {
     let dappClientId = params.dappClientId ?? '';
     let request = params.request ?? { items: [{ name: 'ton_addr' }] };
@@ -389,12 +475,7 @@ export class LocalTonConnectBridge {
     const walletKeyPair = nacl.box.keyPair();
     const walletClientId = Buffer.from(walletKeyPair.publicKey).toString('hex');
     const manifestUrl = request.manifestUrl ?? 'http://localhost/tonconnect-manifest.json';
-    let dappDomain = 'localhost';
-    try {
-      dappDomain = new URL(manifestUrl).host;
-    } catch {
-      dappDomain = 'localhost';
-    }
+    const dappDomain = this.resolveDappDomain(request.manifestUrl, params.requestOrigin);
 
     const walletIndex = params.walletIndex ?? this.activeWalletIndex;
     const wallet = this.getActiveWallet(walletIndex);
@@ -434,14 +515,9 @@ export class LocalTonConnectBridge {
     manifestUrl?: string;
     items?: Array<{ name: string; payload?: string }>;
     walletIndex?: number;
+    requestOrigin?: string;
   }): Promise<unknown> {
-    const manifestUrl = params.manifestUrl ?? 'http://localhost/tonconnect-manifest.json';
-    let dappDomain = 'localhost';
-    try {
-      dappDomain = new URL(manifestUrl).host;
-    } catch {
-      dappDomain = 'localhost';
-    }
+    const dappDomain = this.resolveDappDomain(params.manifestUrl, params.requestOrigin);
     const wallet = this.getActiveWallet(params.walletIndex);
     return this.buildConnectEvent(wallet, dappDomain, params.items ?? [{ name: 'ton_addr' }]);
   }
@@ -451,6 +527,7 @@ export class LocalTonConnectBridge {
     method: string;
     params: string[];
     walletIndex?: number;
+    requestOrigin?: string;
   }): Promise<unknown> {
     if (rpc.method === 'disconnect') {
       return { id: rpc.id, result: {} };
@@ -478,7 +555,7 @@ export class LocalTonConnectBridge {
         walletClientId: 'injected',
         walletIndex: rpc.walletIndex ?? this.activeWalletIndex,
         payload,
-        dappDomain: 'localhost',
+        dappDomain: this.resolveDappDomain(undefined, rpc.requestOrigin),
         sendResponse: async () => {},
       });
     }
@@ -807,11 +884,35 @@ export class LocalTonConnectBridge {
     return entry.onReject(reason);
   }
 
-  buildManifestJson(baseUrl: string, appUrl?: string) {
+  buildManifestJson(
+    baseUrl: string,
+    opts?: string | { origin?: string | null; url?: string | null; headerOrigin?: string | null },
+  ) {
+    const resolvedUrl =
+      typeof opts === 'string'
+        ? normalizeHttpUrl(opts) ?? this.defaultDappUrl ?? baseUrl
+        : normalizeHttpUrl(opts?.origin) ??
+          normalizeHttpUrl(opts?.url) ??
+          this.defaultDappUrl ??
+          normalizeHttpUrl(opts?.headerOrigin) ??
+          baseUrl;
     return {
-      url: appUrl ?? baseUrl,
+      url: resolvedUrl,
       name: 'TON Anvil Local dApp',
       iconUrl: `${baseUrl}/icon.svg`,
+    };
+  }
+
+  buildUiWalletJson(baseUrl: string) {
+    return {
+      appName: 'tonAnvilWallet',
+      name: 'TON Anvil Wallet',
+      imageUrl: `${baseUrl}/icon.svg`,
+      aboutUrl: baseUrl,
+      universalLink: `${baseUrl}/tonconnect/open`,
+      bridgeUrl: `${baseUrl}/bridge`,
+      jsBridgeKey: 'tonAnvilWallet',
+      platforms: ['chrome', 'firefox', 'safari', 'linux', 'macos', 'windows', 'ios', 'android'],
     };
   }
 

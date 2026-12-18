@@ -8,7 +8,7 @@
 
 Local TON dApp and Telegram Mini App harness backed by `@ton/sandbox` (WASM TVM). Ships TonAPI v2, Toncenter v2/v3, a real NaCl-encrypted Local TonConnect v2 Bridge + virtual wallet, an embedded Workbench UI, Playwright E2E fixtures, and an Acton companion proxy mode in one cross-platform Node/TypeScript CLI.
 
-[Use Cases](#use-cases) | [Quick Start](#quick-start) | [Endpoints](#endpoints) | [CLI Reference](#cli-reference) | [Dev JSON-RPC](#dev-json-rpc) | [Testing & Playwright SDK](#testing--playwright-sdk) | [Acton Companion Mode](#acton-companion-mode) | [Repo Map](#repo-map)
+[Use Cases](#use-cases) | [Quick Start](#quick-start) | [Endpoints](#endpoints) | [CLI Reference](#cli-reference) | [TonConnect UI & Mock IPFS](#tonconnect-ui--mock-ipfs) | [Dev JSON-RPC](#dev-json-rpc) | [Testing & Playwright SDK](#testing--playwright-sdk) | [Acton Companion Mode](#acton-companion-mode) | [Repo Map](#repo-map)
 
 ## Use Cases
 
@@ -70,10 +70,12 @@ const tonApi = new TonApiClient({ baseUrl: 'http://127.0.0.1:8081' });
 | `GET /bridge/events` | Local TonConnect v2 SSE bridge (NaCl `crypto_box`) |
 | `POST /bridge/message` | Local TonConnect v2 encrypted RPC endpoint |
 | `POST /tonconnect/connect` | Connect virtual wallet to a `tc://` universal link (with real `ton_proof`) |
-| `GET /tonconnect-manifest.json` | CORS-enabled local manifest proxy |
+| `GET /tonconnect-manifest.json` | CORS-enabled local manifest proxy (resolves `url` from `?origin=`, `--dapp-url`, or `Origin` header) |
+| `GET /tonconnect-ui-wallet.json` | CamelCase `UIWallet` entry for `@tonconnect/ui` `walletsListConfiguration.includeWallets` |
 | `GET /wallets-list.json` | TonConnect wallet list advertising `TON Anvil Wallet` |
 | `GET /tonconnect-inject.js` | Drop-in browser script registering `window.tonAnvilWallet.tonconnect` |
-| `GET /_dev/events` | Live Workbench SSE stream emitting trace, bridge, and RPC state notifications |
+| `POST /ipfs/add`, `GET /ipfs/:cid` | Local in-memory mock IPFS pinning (`multipart/form-data` or raw/JSON body) with deterministic CIDv1 |
+| `GET /_dev/events` | Live Workbench SSE stream emitting trace, bridge, `ton_proof`, and RPC state notifications |
 | `POST /rpc`, `GET/POST /_dev/*` | Dev control JSON-RPC and REST API (`anvil_*` methods) |
 
 ## CLI Reference
@@ -94,6 +96,8 @@ const tonApi = new TonApiClient({ baseUrl: 'http://127.0.0.1:8081' });
 | `--auto-approve` | `false` | Auto-approve incoming TonConnect `sendTransaction` and `signData` requests |
 | `--block-time <ms>` | `0` | Simulate mainnet confirmation delay in milliseconds (0 to 15000) |
 | `--load <file>` | none | Restore chain state from an exported snapshot JSON file |
+| `--dapp-url <url>` | none | Default dApp origin for `/tonconnect-manifest.json` and `ton_proof` domain signing |
+| `--print-env` | `false` | Print ready-to-paste `TON_ENDPOINT`, `TON_V3_ENDPOINT`, `TON_ANVIL_URL`, `WALLET_0`, `WALLET_1` lines on startup |
 | `--quiet` | `false` | Suppress startup banner |
 
 ### Environment Variables
@@ -101,6 +105,40 @@ const tonApi = new TonApiClient({ baseUrl: 'http://127.0.0.1:8081' });
 | Variable | Purpose |
 | :--- | :--- |
 | `TONCENTER_API_KEY` | Optional API key sent as `X-API-Key` when `--fork` fetches remote account states from Toncenter |
+
+## TonConnect UI & Mock IPFS
+
+### `@tonconnect/ui` browser helper (`ton-anvil/client`)
+
+Use the zero-dependency `ton-anvil/client` entry point to inject `/tonconnect-inject.js` once and register `TON Anvil Wallet` via `walletsListConfiguration.includeWallets`:
+
+```ts
+import { TonConnectUI } from '@tonconnect/ui';
+import { anvilTonConnectOptions } from 'ton-anvil/client';
+
+const anvilUrl = process.env.NEXT_PUBLIC_TON_ANVIL_URL ?? 'http://127.0.0.1:8081';
+const options = await anvilTonConnectOptions(anvilUrl);
+
+const tonConnectUI = new TonConnectUI({
+  manifestUrl: `${anvilUrl}/tonconnect-manifest.json`,
+  ...options,
+});
+```
+
+Start `ton-anvil --dapp-url http://localhost:3000 --print-env` so `ton_proof` signatures bind to `localhost:3000` and pass server-side `verifyTonProof` checks out of the box. Recent signed `ton_proof` payloads and domains appear live in the Workbench UI and `/_dev/anvil_stateSummary`.
+
+### Local mock IPFS pinning
+
+Pin JSON metadata or binary assets locally without an external pinning service (10 MB per file, 50 MB in-memory cap):
+
+```bash
+curl -X POST http://127.0.0.1:8081/ipfs/add \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Launchpad Pass #1","image":"ipfs://demo"}'
+# -> {"cid":"bafkrei...","url":"http://127.0.0.1:8081/ipfs/bafkrei...","size":49,"contentType":"application/json","sha256":"..."}
+```
+
+Multipart uploads (`multipart/form-data` with a `file` field) are also supported and served back at `GET /ipfs/:cid` with the original `Content-Type` and CORS headers.
 
 ## Dev JSON-RPC
 
@@ -123,6 +161,7 @@ Call any dev method via `POST /rpc` (`{ "id": "1", "jsonrpc": "2.0", "method": "
 | `anvil_deployMockNftCollection`, `anvil_mintNft` | Deploy Tolk TEP-62 NFT collection and mint items |
 | `anvil_setAutoApprove`, `anvil_selectWallet` | Toggle TonConnect auto-approval or switch active wallet |
 | `anvil_pendingRequests`, `anvil_approveRequest`, `anvil_rejectRequest` | Inspect and resolve queued TonConnect signing requests |
+| `anvil_signedTonProofs` | List recent signed `ton_proof` metadata (`address`, `domain`, `timestamp`, `payload`, `at`) |
 | `anvil_generateTmaInitData` | Generate HMAC-SHA256 signed Telegram WebApp `initData` |
 | `anvil_stateSummary` | Fetch combined Workbench state snapshot |
 
@@ -173,9 +212,10 @@ scripts/
   live-fork-smoke.mjs       Live mainnet fork smoke check against USDt Jetton Master
   run-tests.mjs             Cross-platform Node test runner for compiled test suites
 src/
-  cli.ts                    CLI entry point and startup banner
+  cli.ts                    CLI entry point, --print-env, and startup banner
+  client.ts                 Zero-dep browser helper exported as ton-anvil/client
   index.ts                  Public library exports
-  server.ts                 HTTP router, CORS, error mapping, and SSE wiring
+  server.ts                 HTTP router, CORS, mock IPFS routes, and SSE wiring
   types.ts                  Shared engine, indexer, and API types
   contracts/
     compiled.ts             Precompiled TVM bytecode cells for TEP-74 and TEP-62
@@ -188,6 +228,7 @@ src/
     upstream-adapter.ts     Acton/Toncenter companion proxy adapter with tx/trace sync
     wallets.ts              Deterministic v4r2/v5r1 seeding, signing, and ton_proof
   api/
+    ipfs.ts                 In-memory mock IPFS pinning store and multipart parser
     tonapi.ts               TonAPI v2 REST and SSE handlers
     toncenter.ts            Toncenter v2 JSON-RPC and v3 REST handlers
     dev-rpc.ts              Anvil dev controls, getter decoders, and TMA initData generator

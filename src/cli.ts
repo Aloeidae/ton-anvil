@@ -23,9 +23,22 @@ Options:
   --auto-approve        Automatically approve TonConnect sendTransaction/signData requests
   --block-time <ms>     Simulate mainnet confirmation delay in milliseconds (default: 0)
   --load <file>         Restore chain state from exported snapshot JSON file
+  --dapp-url <url>      Default dApp origin for /tonconnect-manifest.json and ton_proof
+  --print-env           Print ready-to-paste .env lines on startup
   --quiet               Suppress startup banner
   --help, -h            Show this help message
 `);
+}
+
+function formatAnvilEnv(baseUrl: string, wallets: Array<{ friendlyAddress: string }>): string {
+  const lines = [
+    `TON_ENDPOINT=${baseUrl}/api/v2/jsonRPC`,
+    `TON_V3_ENDPOINT=${baseUrl}/api/v3`,
+    `TON_ANVIL_URL=${baseUrl}`,
+  ];
+  if (wallets[0]) lines.push(`WALLET_0=${wallets[0].friendlyAddress}`);
+  if (wallets[1]) lines.push(`WALLET_1=${wallets[1].friendlyAddress}`);
+  return lines.join('\n');
 }
 
 function parseArgs(argv: string[]): TonAnvilOptions & { help?: boolean } {
@@ -89,6 +102,12 @@ function parseArgs(argv: string[]): TonAnvilOptions & { help?: boolean } {
       case '--load':
         opts.loadSnapshotPath = next();
         break;
+      case '--dapp-url':
+        opts.dappUrl = next();
+        break;
+      case '--print-env':
+        opts.printEnv = true;
+        break;
       case '--quiet':
         opts.quiet = true;
         break;
@@ -119,7 +138,12 @@ async function main(): Promise<void> {
     console.log(`Toncenter v3:  ${server.toncenterV3Url}/masterchainInfo`);
     console.log(`TonConnect:    ${server.bridgeUrl} (auto-approve: ${server.bridge.isAutoApprove() ? 'ON' : 'OFF'})`);
     console.log(`Manifest:      ${server.manifestUrl}`);
+    console.log(`UI Wallet:     ${server.url}/tonconnect-ui-wallet.json`);
     console.log(`JS Bridge:     ${server.url}/tonconnect-inject.js`);
+    console.log(`Mock IPFS:     ${server.url}/ipfs/add`);
+    if (server.bridge.getDefaultDappUrl()) {
+      console.log(`dApp Origin:   ${server.bridge.getDefaultDappUrl()}`);
+    }
     console.log('');
     console.log('Seeded Accounts:');
     for (const w of wallets) {
@@ -130,6 +154,10 @@ async function main(): Promise<void> {
     console.log('');
     console.log(`Wallet #0 Mnemonic: ${wallets[0]?.mnemonic.join(' ')}`);
     console.log('');
+  }
+
+  if (opts.printEnv) {
+    console.log(formatAnvilEnv(server.url, wallets));
   }
 
   const shutdown = async () => {

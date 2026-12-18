@@ -804,6 +804,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
             <div class="panel-head">
               <h2 class="panel-title">Local Seeded Wallets</h2>
               <div class="row" style="gap:6px;">
+                <button class="sm" id="copy-env-btn" type="button" onclick="copyEnvBlock()">Copy .env</button>
                 <select id="new-wallet-ver" class="sm" aria-label="New wallet version">
                   <option value="v4r2">v4r2</option>
                   <option value="v5r1">v5r1</option>
@@ -861,6 +862,14 @@ export function renderWorkbenchHtml(baseUrl: string): string {
               </div>
 
               <div id="pending-list" class="stack" style="gap: 10px;"></div>
+
+              <div style="border-top: 1px solid var(--border); padding-top: 12px;">
+                <div class="row-between" style="margin-bottom: 6px;">
+                  <span class="sub-heading" style="margin-bottom: 0;">Signed ton_proof</span>
+                  <span class="panel-meta num" id="proof-count">0 signed</span>
+                </div>
+                <div id="signed-proofs-list" class="stack" style="gap: 8px;"></div>
+              </div>
 
               <div style="border-top: 1px solid var(--border); padding-top: 12px;">
                 <div class="muted" style="margin-bottom: 6px;">External app universal link (optional)</div>
@@ -1037,6 +1046,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     let currentSeqno = 1;
     let activeAccountRaw = null;
     let expandedTraces = new Set();
+    let latestAccounts = [];
     let latestContracts = [];
     let toastTimer = null;
     const DEFAULT_QUICK_GETTERS = ['get_jetton_data', 'get_wallet_data', 'get_collection_data', 'get_nft_data', 'seqno'];
@@ -1125,10 +1135,12 @@ export function renderWorkbenchHtml(baseUrl: string): string {
         ['TonAPI v2', BASE + '/v2/status'],
         ['Toncenter v2 RPC', BASE + '/api/v2/jsonRPC'],
         ['Toncenter v3 REST', BASE + '/api/v3/masterchainInfo'],
+        ['TonConnect UI Wallet', BASE + '/tonconnect-ui-wallet.json'],
         ['TonConnect Wallets', BASE + '/wallets-list.json'],
         ['TonConnect Bridge', BASE + '/bridge'],
         ['TonConnect Manifest', BASE + '/tonconnect-manifest.json'],
         ['Injected JS Bridge', BASE + '/tonconnect-inject.js'],
+        ['Mock IPFS Pinning', BASE + '/ipfs/add'],
         ['Live Dev SSE', BASE + '/_dev/events'],
         ['Dev JSON-RPC', BASE + '/rpc']
       ];
@@ -1239,6 +1251,21 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       } finally {
         input.value = '';
       }
+    }
+
+    function copyEnvBlock() {
+      const lines = [
+        'TON_ENDPOINT=' + BASE + '/api/v2/jsonRPC',
+        'TON_V3_ENDPOINT=' + BASE + '/api/v3',
+        'TON_ANVIL_URL=' + BASE
+      ];
+      if (latestAccounts[0] && latestAccounts[0].friendlyAddress) {
+        lines.push('WALLET_0=' + latestAccounts[0].friendlyAddress);
+      }
+      if (latestAccounts[1] && latestAccounts[1].friendlyAddress) {
+        lines.push('WALLET_1=' + latestAccounts[1].friendlyAddress);
+      }
+      copyText(lines.join('\\n'), 'Copied .env');
     }
 
     async function createNewWallet() {
@@ -1427,6 +1454,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       currentSeqno = Number(s.seqno || 1);
       const activeAcc = (s.accounts || []).find((a) => a.active) || (s.accounts || [])[0];
       activeAccountRaw = activeAcc ? activeAcc.rawAddress : null;
+      latestAccounts = s.accounts || [];
       latestContracts = s.contracts || [];
 
       const blockMs = Number(s.blockTimeMs || 0);
@@ -1538,6 +1566,24 @@ export function renderWorkbenchHtml(baseUrl: string): string {
             '</div>' +
           '</div>';
         }).join('');
+      }
+
+      const proofs = s.signedTonProofs || [];
+      document.getElementById('proof-count').textContent = proofs.length + ' signed';
+      const prEl = document.getElementById('signed-proofs-list');
+      if (proofs.length === 0) {
+        prEl.innerHTML = '<div class="muted">No ton_proof signatures yet.</div>';
+      } else {
+        prEl.innerHTML = proofs.slice(0, 5).map((p) =>
+          '<div class="list-item">' +
+            '<div class="row-between">' +
+              '<strong class="mono">' + escapeHtml(p.domain) + '</strong>' +
+              '<span class="mono muted">ts ' + escapeHtml(p.timestamp) + '</span>' +
+            '</div>' +
+            '<div class="muted mono" style="margin-top:4px; word-break:break-all;">payload: ' + escapeHtml(p.payload) + '</div>' +
+            '<div class="muted mono" style="margin-top:2px;">addr: ' + escapeHtml(shortAddr(p.address)) + '</div>' +
+          '</div>'
+        ).join('');
       }
 
       document.getElementById('tx-count').textContent = s.traces.length + ' traces';
