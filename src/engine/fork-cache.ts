@@ -1,7 +1,38 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cell, type AccountState, type Address } from '@ton/core';
 import type { RemoteBlockchainStorageClient } from '@ton/sandbox';
+
+let tmpFileSeq = 0;
+
+function atomicWriteFile(file: string, content: string): void {
+  const tmpFile = `${file}.${process.pid}.${++tmpFileSeq}.tmp`;
+  try {
+    writeFileSync(tmpFile, content, 'utf8');
+    renameSync(tmpFile, file);
+  } catch (err) {
+    try {
+      if (existsSync(tmpFile)) unlinkSync(tmpFile);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw err;
+  }
+}
+
+function parseRetryAfterMs(header: string | null): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return Math.min(Number(trimmed) * 1000, 15_000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, Math.min(dateMs - Date.now(), 15_000));
+  }
+  return null;
+}
 
 interface CachedAccountJson {
   balance: string;
@@ -82,17 +113,22 @@ function deserializeAccount(raw: CachedAccountJson): Awaited<ReturnType<RemoteBl
 async function fetchWithRetry(url: string, headers: Record<string, string>, retries = 3): Promise<Response> {
   let attempt = 0;
   while (true) {
-    const res = await fetch(url, { headers });
-    if ((res.status === 429 || res.status === 503) && attempt < retries) {
+    const res = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+    const retryable =
+      res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+    if (retryable && attempt < retries) {
       attempt += 1;
-      await new Promise((resolve) => setTimeout(resolve, 1100 * attempt));
+      const delayMs = parseRetryAfterMs(res.headers.get('retry-after')) ?? 1100 * attempt;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
       continue;
     }
     return res;
   }
 }
 
-// Persists forked account states by (seqno, address) so repeated CI runs avoid upstream rate limits.
 export function createTonCenterRemoteStorageClient(
   baseUrl: string,
   opts?: { apiKey?: string; skipAddresses?: Set<string> },
@@ -149,10 +185,13 @@ export function createTonCenterRemoteStorageClient(
           },
         };
       } else if (info.state === 'frozen' && info.frozen_hash) {
-        state = {
-          type: 'frozen',
-          stateHash: BigInt(`0x${Buffer.from(info.frozen_hash, 'base64').toString('hex')}`),
-        };
+        const frozenBuf = Buffer.from(info.frozen_hash, 'base64');
+        if (frozenBuf.length === 32) {
+          state = {
+            type: 'frozen',
+            stateHash: BigInt(`0x${frozenBuf.toString('hex')}`),
+          };
+        }
       }
       const lt = info.last_transaction_id?.lt ? BigInt(info.last_transaction_id.lt) : 0n;
       const hash = info.last_transaction_id?.hash
@@ -171,42 +210,73 @@ export function createCachedRemoteStorageClient(
   inner: RemoteBlockchainStorageClient,
   cacheDir: string,
   skipAddresses?: Set<string>,
+  endpointKey?: string,
 ): RemoteBlockchainStorageClient {
-  mkdirSync(cacheDir, { recursive: true });
-  const seqnoFile = join(cacheDir, 'last-seqno.json');
+  const effectiveDir = endpointKey
+    ? join(cacheDir, createHash('sha256').update(endpointKey).digest('hex').slice(0, 16))
+    : cacheDir;
+  mkdirSync(effectiveDir, { recursive: true });
+  const seqnoFile = join(effectiveDir, 'last-seqno.json');
+  type RemoteAccount = Awaited<ReturnType<RemoteBlockchainStorageClient['getAccount']>>;
+  const inFlight = new Map<string, Promise<RemoteAccount>>();
 
   return {
     async getLastBlockSeqno(): Promise<number> {
       try {
         const seqno = await inner.getLastBlockSeqno();
-        writeFileSync(seqnoFile, JSON.stringify({ seqno }), 'utf8');
+        atomicWriteFile(seqnoFile, JSON.stringify({ seqno }));
         return seqno;
       } catch (err) {
         if (existsSync(seqnoFile)) {
-          const cached = JSON.parse(readFileSync(seqnoFile, 'utf8')) as { seqno: number };
-          return cached.seqno;
+          try {
+            const cached = JSON.parse(readFileSync(seqnoFile, 'utf8')) as { seqno?: unknown };
+            if (typeof cached.seqno === 'number' && Number.isFinite(cached.seqno)) {
+              return cached.seqno;
+            }
+          } catch {
+            // Treat corrupt seqno cache as miss.
+          }
         }
         throw err;
       }
     },
 
     async getAccount(seqno: number, address: Address) {
-      if (skipAddresses?.has(address.toRawString())) {
+      const rawAddr = address.toRawString();
+      if (skipAddresses?.has(rawAddr)) {
         return { balance: 0n, state: { type: 'uninit' as const } };
       }
-      const safeAddr = address.toRawString().replace(':', '_');
-      const blockDir = join(cacheDir, String(seqno));
+      const safeAddr = rawAddr.replace(':', '_');
+      const blockDir = join(effectiveDir, String(seqno));
       const file = join(blockDir, `${safeAddr}.json`);
 
       if (existsSync(file)) {
-        const raw = JSON.parse(readFileSync(file, 'utf8')) as CachedAccountJson;
-        return deserializeAccount(raw);
+        try {
+          const raw = JSON.parse(readFileSync(file, 'utf8')) as CachedAccountJson;
+          return deserializeAccount(raw);
+        } catch {
+          // Treat corrupt account cache as miss.
+        }
       }
 
-      const fetched = await inner.getAccount(seqno, address);
-      mkdirSync(blockDir, { recursive: true });
-      writeFileSync(file, JSON.stringify(serializeAccount(fetched), null, 2), 'utf8');
-      return fetched;
+      const key = `${seqno}:${rawAddr}`;
+      const existing = inFlight.get(key);
+      if (existing) {
+        return existing;
+      }
+
+      const pending = (async () => {
+        const fetched = await inner.getAccount(seqno, address);
+        mkdirSync(blockDir, { recursive: true });
+        atomicWriteFile(file, JSON.stringify(serializeAccount(fetched), null, 2));
+        return fetched;
+      })();
+      inFlight.set(key, pending);
+      try {
+        return await pending;
+      } finally {
+        inFlight.delete(key);
+      }
     },
   };
 }

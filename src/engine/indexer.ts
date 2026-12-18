@@ -1,5 +1,6 @@
-import { Address, beginCell, Cell, storeMessage, storeTransaction } from '@ton/core';
+import { Address, beginCell, Cell, storeMessage, storeStateInit, storeTransaction } from '@ton/core';
 import type { BlockchainTransaction } from '@ton/sandbox';
+import { decodeOpcodeLabel } from './exit-codes.js';
 import type {
   AccountStatus,
   DeployedContractRecord,
@@ -50,14 +51,7 @@ function indexMessage(msg: NonNullable<BlockchainTransaction['inMessage']>): Ind
   const { opcode, comment } = decodeBodyMeta(msg.body);
   const bodyBoc = msg.body.toBoc().toString('base64');
   const initBoc = msg.init
-    ? beginCell()
-        .storeBit(Boolean(msg.init.splitDepth))
-        .storeBit(Boolean(msg.init.special))
-        .storeMaybeRef(msg.init.code ?? null)
-        .storeMaybeRef(msg.init.data ?? null)
-        .endCell()
-        .toBoc()
-        .toString('base64')
+    ? beginCell().store(storeStateInit(msg.init)).endCell().toBoc().toString('base64')
     : null;
   const hash = beginCell().store(storeMessage(msg)).endCell().hash().toString('hex');
 
@@ -151,6 +145,14 @@ function resolveTxWorkchain(tx: BlockchainTransaction): number {
     }
   }
   return 0;
+}
+
+function normalizeAddressFilter(raw: string): string {
+  try {
+    return Address.parse(raw).toRawString();
+  } catch {
+    return raw.trim().toLowerCase();
+  }
 }
 
 function normalizeLookupHash(raw: string): { hex: string; b64: string } {
@@ -250,7 +252,7 @@ export class ChainIndexer {
   }
 
   getContractLabel(rawAddress: string): string | undefined {
-    return this.contractLabels.get(rawAddress);
+    return this.contractLabels.get(normalizeAddressFilter(rawAddress));
   }
 
   getDeployedContracts(): DeployedContractRecord[] {
@@ -258,7 +260,7 @@ export class ChainIndexer {
   }
 
   getJettonMaster(address: string): JettonMasterRecord | null {
-    return this.jettonMasters.get(address) ?? null;
+    return this.jettonMasters.get(normalizeAddressFilter(address)) ?? null;
   }
 
   getJettonMasters(): JettonMasterRecord[] {
@@ -266,14 +268,15 @@ export class ChainIndexer {
   }
 
   getJettonWallet(walletAddress: string): JettonWalletRecord | null {
-    const rec = this.jettonWallets.get(walletAddress);
+    const rec = this.jettonWallets.get(normalizeAddressFilter(walletAddress));
     return rec ? { ...rec } : null;
   }
 
   getJettonHolders(masterAddress: string): JettonWalletRecord[] {
+    const target = normalizeAddressFilter(masterAddress);
     const out: JettonWalletRecord[] = [];
     for (const w of this.jettonWallets.values()) {
-      if (w.masterAddress === masterAddress && w.balance > 0n) {
+      if (w.masterAddress === target && w.balance > 0n) {
         out.push({ ...w });
       }
     }
@@ -282,9 +285,10 @@ export class ChainIndexer {
   }
 
   getAccountJettons(ownerAddress: string): JettonWalletRecord[] {
+    const target = normalizeAddressFilter(ownerAddress);
     const out: JettonWalletRecord[] = [];
     for (const w of this.jettonWallets.values()) {
-      if (w.ownerAddress === ownerAddress) {
+      if (w.ownerAddress === target) {
         out.push({ ...w });
       }
     }
@@ -292,7 +296,7 @@ export class ChainIndexer {
   }
 
   getNftCollection(address: string): NftCollectionRecord | null {
-    return this.nftCollections.get(address) ?? null;
+    return this.nftCollections.get(normalizeAddressFilter(address)) ?? null;
   }
 
   getNftCollections(): NftCollectionRecord[] {
@@ -300,13 +304,14 @@ export class ChainIndexer {
   }
 
   getNftItem(address: string): NftItemRecord | null {
-    return this.nftItems.get(address) ?? null;
+    return this.nftItems.get(normalizeAddressFilter(address)) ?? null;
   }
 
   getAccountNfts(ownerAddress: string): NftItemRecord[] {
+    const target = normalizeAddressFilter(ownerAddress);
     const out: NftItemRecord[] = [];
     for (const item of this.nftItems.values()) {
-      if (item.ownerAddress === ownerAddress) {
+      if (item.ownerAddress === target) {
         out.push({ ...item });
       }
     }
@@ -314,9 +319,10 @@ export class ChainIndexer {
   }
 
   getCollectionNfts(collectionAddress: string): NftItemRecord[] {
+    const target = normalizeAddressFilter(collectionAddress);
     const out: NftItemRecord[] = [];
     for (const item of this.nftItems.values()) {
-      if (item.collectionAddress === collectionAddress) {
+      if (item.collectionAddress === target) {
         out.push({ ...item });
       }
     }
@@ -352,7 +358,9 @@ export class ChainIndexer {
 
       let storageFee = 0n;
       let computeFee = 0n;
+      let gasUsed = 0n;
       let actionFee = 0n;
+      let totalFwdFees = 0n;
       let computeExitCode = 0;
       let actionResultCode = 0;
       let aborted = false;
@@ -366,15 +374,22 @@ export class ChainIndexer {
         }
         if (tx.description.computePhase.type === 'vm') {
           computeFee = tx.description.computePhase.gasFees;
+          gasUsed = tx.description.computePhase.gasUsed;
           computeExitCode = tx.description.computePhase.exitCode;
         }
         if (tx.description.actionPhase) {
           actionFee = tx.description.actionPhase.totalActionFees ?? 0n;
+          totalFwdFees = tx.description.actionPhase.totalFwdFees ?? 0n;
           actionResultCode = tx.description.actionPhase.resultCode;
         }
       }
 
       const inMsg = tx.inMessage ? indexMessage(tx.inMessage) : null;
+      const inMsgOpcode =
+        inMsg && inMsg.opcode !== null
+          ? `0x${(inMsg.opcode >>> 0).toString(16).padStart(8, '0')}`
+          : undefined;
+      const opcodeLabel = decodeOpcodeLabel(inMsg?.opcode ?? undefined);
       const outMsgs = tx.outMessages.values().map(indexMessage);
       const parentHash = tx.parent ? (hashByRef.get(tx.parent) ?? null) : null;
       const childrenHashes = tx.children
@@ -394,9 +409,14 @@ export class ChainIndexer {
         storageFee,
         computeFee,
         actionFee,
+        inMsgOpcode,
+        opcodeLabel,
+        gasUsed,
+        gasFees: computeFee,
+        totalFwdFees,
         computeExitCode,
         actionResultCode,
-        success: !aborted && computeExitCode === 0 && actionResultCode === 0,
+        success: !aborted && (computeExitCode === 0 || computeExitCode === 1) && actionResultCode === 0,
         aborted,
         destroyed,
         inMsg,
@@ -422,6 +442,13 @@ export class ChainIndexer {
     };
 
     return trace;
+  }
+
+  indexExternalMessageHash(extHash: string, tx: IndexedTransaction): void {
+    const { hex, b64 } = normalizeLookupHash(extHash);
+    this.txByInMsgHash.set(extHash, tx);
+    this.txByInMsgHash.set(hex, tx);
+    this.txByInMsgHash.set(b64, tx);
   }
 
   private indexTxMessages(tx: IndexedTransaction): void {
@@ -572,7 +599,7 @@ export class ChainIndexer {
       slice.loadUint(32); // op
       slice.loadUintBig(64); // query_id
       const amount = slice.loadCoins();
-      const dest = slice.loadAddress();
+      const dest = slice.loadMaybeAddress();
       const walletRec = this.jettonWallets.get(walletAddr);
       const master = walletRec ? this.jettonMasters.get(walletRec.masterAddress) : null;
       return {
@@ -594,7 +621,7 @@ export class ChainIndexer {
       const slice = Cell.fromBase64(bodyBoc).beginParse();
       slice.loadUint(32); // op
       slice.loadUintBig(64); // query_id
-      const newOwner = slice.loadAddress();
+      const newOwner = slice.loadMaybeAddress();
       if (!newOwner) return null;
       return { newOwner: newOwner.toRawString() };
     } catch {
@@ -605,7 +632,8 @@ export class ChainIndexer {
   getTransactions(filter?: { address?: string; limit?: number; beforeLt?: bigint }): IndexedTransaction[] {
     let list = this.transactions;
     if (filter?.address) {
-      list = list.filter((tx) => tx.account === filter.address);
+      const target = normalizeAddressFilter(filter.address);
+      list = list.filter((tx) => tx.account === target);
     }
     if (filter?.beforeLt !== undefined) {
       list = list.filter((tx) => tx.lt < filter.beforeLt!);
@@ -636,7 +664,8 @@ export class ChainIndexer {
   getTraces(filter?: { address?: string; limit?: number }): IndexedTrace[] {
     let list = this.traces;
     if (filter?.address) {
-      list = list.filter((tr) => tr.accountsInvolved.includes(filter.address!));
+      const target = normalizeAddressFilter(filter.address);
+      list = list.filter((tr) => tr.accountsInvolved.includes(target));
     }
     const descending = [...list].reverse();
     const limit = filter?.limit ?? 50;

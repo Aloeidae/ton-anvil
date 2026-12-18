@@ -10,8 +10,8 @@ import {
   storeStateInit,
 } from '@ton/core';
 import {
-  keyPairFromSeed,
   mnemonicToPrivateKey,
+  mnemonicValidate,
   mnemonicWordList,
   sign,
 } from '@ton/crypto';
@@ -24,16 +24,24 @@ export const DEFAULT_DEV_MNEMONIC =
 
 export const DEFAULT_WALLET_V4_ID = 698983191;
 
-function deriveSubMnemonic(rootSeed: Buffer, index: number): string[] {
-  const words: string[] = [];
+const derivedKeyCache = new Map<string, { words: string[]; publicKeyHex: string; secretKeyHex: string }>();
+
+async function deriveValidSubMnemonic(seed: Buffer, index: number): Promise<string[]> {
   const list = mnemonicWordList;
-  const h = createHmac('sha512', rootSeed).update(`ton-anvil-wallet-${index}`).digest();
-  for (let i = 0; i < 24; i++) {
-    const offset = (i * 2) % (h.length - 2);
-    const val = ((h[offset] << 8) | h[offset + 1]) % list.length;
-    words.push(list[val]);
+  for (let nonce = 0; ; nonce++) {
+    const h = createHmac('sha512', seed)
+      .update(`ton-anvil-wallet-${index}-${nonce}`)
+      .digest();
+    const words: string[] = [];
+    for (let i = 0; i < 24; i++) {
+      const offset = (i * 2) % (h.length - 2);
+      const val = ((h[offset] << 8) | h[offset + 1]) % list.length;
+      words.push(list[val]);
+    }
+    if (await mnemonicValidate(words)) {
+      return words;
+    }
   }
-  return words;
 }
 
 export async function deriveWalletAtIndex(opts: {
@@ -46,23 +54,45 @@ export async function deriveWalletAtIndex(opts: {
     .trim()
     .split(/\s+/)
     .filter(Boolean);
-  const rootKey = await mnemonicToPrivateKey(baseWords);
-  const rootSeed = Buffer.from(rootKey.secretKey.subarray(0, 32));
+  const cacheKey = `${baseWords.join(' ')}\0${opts.index}`;
+  const cached = derivedKeyCache.get(cacheKey);
 
   let kp: { publicKey: Buffer; secretKey: Buffer };
   let words: string[];
-  if (opts.index === 0) {
-    kp = rootKey;
-    words = baseWords;
+
+  if (cached) {
+    words = [...cached.words];
+    kp = {
+      publicKey: Buffer.from(cached.publicKeyHex, 'hex'),
+      secretKey: Buffer.from(cached.secretKeyHex, 'hex'),
+    };
   } else {
-    const childSeed = createHmac('sha256', rootSeed)
-      .update(`m/44'/607'/${opts.index}'`)
-      .digest();
-    kp = keyPairFromSeed(childSeed);
-    words = deriveSubMnemonic(rootSeed, opts.index);
-    childSeed.fill(0);
+    const rootKey = await mnemonicToPrivateKey(baseWords);
+    const rootSeed = Buffer.from(rootKey.secretKey.subarray(0, 32));
+    try {
+      if (opts.index === 0) {
+        kp = rootKey;
+        words = baseWords;
+      } else {
+        const childSeed = createHmac('sha256', rootSeed)
+          .update(`m/44'/607'/${opts.index}'`)
+          .digest();
+        try {
+          words = await deriveValidSubMnemonic(childSeed, opts.index);
+          kp = await mnemonicToPrivateKey(words);
+        } finally {
+          childSeed.fill(0);
+        }
+      }
+    } finally {
+      rootSeed.fill(0);
+    }
+    derivedKeyCache.set(cacheKey, {
+      words: [...words],
+      publicKeyHex: kp.publicKey.toString('hex'),
+      secretKeyHex: kp.secretKey.toString('hex'),
+    });
   }
-  rootSeed.fill(0);
 
   let address: Address;
   let init: { code: Cell; data: Cell };
@@ -213,6 +243,11 @@ export function createTonProof(params: {
   payload: string;
   signature: string;
 } {
+  if (!Number.isFinite(params.timestamp) || params.timestamp < 0) {
+    throw new RangeError(`Invalid ton_proof timestamp: ${params.timestamp}`);
+  }
+  const timestamp = Math.floor(params.timestamp);
+
   const domainBuf = Buffer.from(params.domain, 'utf8');
   const domainLenBuf = Buffer.alloc(4);
   domainLenBuf.writeUInt32LE(domainBuf.length, 0);
@@ -221,7 +256,7 @@ export function createTonProof(params: {
   wcBuf.writeInt32BE(params.wallet.address.workChain, 0);
 
   const tsBuf = Buffer.alloc(8);
-  tsBuf.writeBigUInt64LE(BigInt(params.timestamp), 0);
+  tsBuf.writeBigUInt64LE(BigInt(timestamp), 0);
 
   const payloadBuf = Buffer.from(params.payload, 'utf8');
   const msg = Buffer.concat([
@@ -247,7 +282,7 @@ export function createTonProof(params: {
   secretKey.fill(0);
 
   return {
-    timestamp: params.timestamp,
+    timestamp,
     domain: {
       lengthBytes: domainBuf.length,
       value: params.domain,

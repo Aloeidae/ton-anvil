@@ -39,3 +39,46 @@ const EXIT_CODE_LABELS: Record<number, string> = {
 export function decodeExitCode(code: number): string {
   return EXIT_CODE_LABELS[code] ?? `Exit code ${code}`;
 }
+
+const OPCODE_LABELS: Record<number, string> = {
+  0x00000000: 'Text Comment',
+  0x2167da4b: 'Encrypted Comment',
+  0x0f8a7ea5: 'Jetton Transfer',
+  0x178d4519: 'Jetton Internal Transfer',
+  0x7362d09c: 'Jetton Transfer Notification',
+  0x595f07bc: 'Jetton Burn',
+  0x7bdd97de: 'Jetton Burn Notification',
+  0xd53276db: 'Excesses',
+  0x5fcc3d14: 'NFT Transfer',
+  0x05138d91: 'NFT Ownership Assigned',
+  0x2fcb26a2: 'NFT Get Static Data',
+  0x8b771735: 'NFT Report Static Data',
+  0x693d3950: 'NFT Get Royalty Params',
+  0x00000015: 'Jetton Mint',
+  0x00000001: 'Deploy / Init',
+};
+
+export function decodeOpcodeLabel(opcode: string | number | undefined): string | undefined {
+  if (opcode === undefined) return undefined;
+  let num: number;
+  if (typeof opcode === 'number') {
+    if (!Number.isFinite(opcode)) return undefined;
+    num = opcode >>> 0;
+  } else {
+    const s = opcode.trim().toLowerCase();
+    if (!s) return undefined;
+    if (s.startsWith('0x')) {
+      const hex = s.slice(2);
+      if (!/^[0-9a-f]+$/.test(hex)) return undefined;
+      num = Number.parseInt(hex, 16) >>> 0;
+    } else if (/^\d+$/.test(s)) {
+      num = Number.parseInt(s, 10) >>> 0;
+    } else if (/^[0-9a-f]+$/.test(s)) {
+      num = Number.parseInt(s, 16) >>> 0;
+    } else {
+      return undefined;
+    }
+    if (Number.isNaN(num)) return undefined;
+  }
+  return OPCODE_LABELS[num];
+}

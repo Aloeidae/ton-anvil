@@ -120,9 +120,15 @@ function formatToncenterV3Stack(stack: TupleItem[]): unknown[] {
 }
 
 export function parseToncenterStack(raw: unknown): TupleItem[] {
-  if (!Array.isArray(raw)) return [];
+  let list: unknown = raw;
+  if (typeof list === 'string') {
+    const trimmed = list.trim();
+    if (!trimmed) return [];
+    list = JSON.parse(trimmed);
+  }
+  if (!Array.isArray(list)) return [];
   const items: TupleItem[] = [];
-  for (const entry of raw) {
+  for (const entry of list) {
     let kind: string;
     let val: unknown;
     if (Array.isArray(entry) && entry.length >= 1) {
@@ -285,6 +291,7 @@ export async function handleToncenterV2Method(
       return {
         '@type': 'raw.extMessageInfo',
         hash: out.hashBase64,
+        hash_norm: out.hashBase64,
       };
     }
 
@@ -326,11 +333,41 @@ export async function handleToncenterV2Method(
       const initCodeB64 = String(params.init_code ?? '');
       const initDataB64 = String(params.init_data ?? '');
       const addrStr = String(params.address ?? '').trim();
+      const ignoreChksig =
+        params.ignore_chksig === undefined
+          ? true
+          : params.ignore_chksig === true ||
+            params.ignore_chksig === 'true' ||
+            params.ignore_chksig === '1';
       let inFwdFee = 2_400_000;
       let storageFee = 1_200_000;
       let gasFee = 7_200_000;
       let fwdFee = 1_200_000;
+      let destinationFees: Array<{
+        '@type': 'fees';
+        in_fwd_fee: number;
+        storage_fee: number;
+        gas_fee: number;
+        fwd_fee: number;
+      }> = [];
       if (bodyB64) {
+        const mapTxFees = (tx: IndexedTransaction) => {
+          const txStorage = Number(tx.storageFee);
+          const txGas = Number(tx.computeFee);
+          const txInFwd = Number(tx.inMsg?.importFee ?? 0n);
+          let txFwd = Number(tx.actionFee);
+          const sum = txInFwd + txStorage + txGas + txFwd;
+          if (sum < Number(tx.totalFees)) {
+            txFwd += Number(tx.totalFees) - sum;
+          }
+          return {
+            '@type': 'fees' as const,
+            in_fwd_fee: txInFwd,
+            storage_fee: txStorage,
+            gas_fee: txGas,
+            fwd_fee: txFwd,
+          };
+        };
         try {
           let emuBoc: Buffer;
           if (addrStr) {
@@ -349,18 +386,23 @@ export async function handleToncenterV2Method(
           }
           const emu = await engine.emulateExternalMessage(emuBoc);
           const rootTx = emu.trace.transactions[0];
-          if (rootTx && emu.totalFees > 0n) {
-            storageFee = Number(rootTx.storageFee);
-            gasFee = Number(rootTx.computeFee);
-            fwdFee = Number(rootTx.actionFee);
-            inFwdFee = Number(rootTx.inMsg?.importFee ?? 0n);
-            const sum = inFwdFee + storageFee + gasFee + fwdFee;
-            if (sum < Number(emu.totalFees)) {
-              fwdFee += Number(emu.totalFees) - sum;
-            }
+          if (!ignoreChksig && (!emu.success || (rootTx && !rootTx.success))) {
+            throw new Error(
+              `Emulation failed with exit code ${rootTx?.computeExitCode ?? -1}`,
+            );
           }
-        } catch {
-          // Keep default estimate when body cannot be emulated.
+          if (rootTx && rootTx.totalFees > 0n) {
+            const rootFees = mapTxFees(rootTx);
+            inFwdFee = rootFees.in_fwd_fee;
+            storageFee = rootFees.storage_fee;
+            gasFee = rootFees.gas_fee;
+            fwdFee = rootFees.fwd_fee;
+          }
+          destinationFees = emu.trace.transactions.slice(1).map(mapTxFees);
+        } catch (err) {
+          if (!ignoreChksig) {
+            throw err;
+          }
         }
       }
       return {
@@ -372,7 +414,7 @@ export async function handleToncenterV2Method(
           gas_fee: gasFee,
           fwd_fee: fwdFee,
         },
-        destination_fees: [],
+        destination_fees: destinationFees,
       };
     }
 
@@ -481,6 +523,48 @@ export async function handleToncenterV2Method(
   }
 }
 
+function clampV3Limit(raw: string | null, defaultVal: number, maxVal = 256): number {
+  if (raw === null || raw.trim() === '') return defaultVal;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return defaultVal;
+  return Math.min(Math.floor(n), maxVal);
+}
+
+function parseV3Offset(raw: string | null): number {
+  if (raw === null || raw.trim() === '') return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function parseOptionalBigInt(raw: string | null): bigint | undefined {
+  if (raw === null || raw.trim() === '') return undefined;
+  return BigInt(raw.trim());
+}
+
+function parseAddressList(query: URLSearchParams, paramName: string): string[] {
+  return query
+    .getAll(paramName)
+    .flatMap((v) => v.split(','))
+    .map((v) => v.trim())
+    .filter(Boolean)
+    .map((v) => Address.parse(v).toRawString());
+}
+
+function matchesTxHash(tx: IndexedTransaction, queryHash: string): boolean {
+  const q = queryHash.trim();
+  const qLower = q.toLowerCase();
+  if (tx.hash === qLower || tx.hashBase64 === q) return true;
+  if (!/^[0-9a-fA-F]{64}$/.test(q)) {
+    try {
+      const hex = Buffer.from(q, 'base64').toString('hex');
+      if (tx.hash === hex) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export async function handleToncenterV3Route(
   engine: ChainEngine,
   method: string,
@@ -501,10 +585,12 @@ export async function handleToncenterV3Route(
 
   if (method === 'GET' && (subpath === 'accountStates' || subpath === 'walletStates')) {
     const addresses = query.getAll('address').flatMap((v) => v.split(',')).filter(Boolean);
+    const isWalletRoute = subpath === 'walletStates';
     const results = await Promise.all(
       addresses.map(async (raw) => {
-        const acc = await engine.getAccount(Address.parse(raw));
-        return {
+        const parsedAddr = Address.parse(raw);
+        const acc = await engine.getAccount(parsedAddr);
+        const base = {
           address: acc.address,
           account_state_hash: Buffer.from(acc.lastTxHash, 'hex').toString('base64'),
           balance: acc.balance.toString(),
@@ -514,19 +600,52 @@ export async function handleToncenterV3Route(
           last_transaction_lt: acc.lastTxLt.toString(),
           last_transaction_hash: Buffer.from(acc.lastTxHash, 'hex').toString('base64'),
         };
+        if (!isWalletRoute) return base;
+        let seqno: number | null = null;
+        if (acc.isWallet) {
+          seqno = 0;
+          try {
+            const seqRes = await engine.runGetMethod(parsedAddr, 'seqno');
+            if (seqRes.success && seqRes.stack[0]?.type === 'int') {
+              seqno = Number(seqRes.stack[0].value);
+            }
+          } catch {
+            seqno = 0;
+          }
+        }
+        return {
+          ...base,
+          is_wallet: acc.isWallet,
+          wallet_type: acc.isWallet ? (acc.interfaces[0] ?? 'wallet_v4r2') : null,
+          seqno,
+        };
       }),
     );
     return {
       status: 200,
-      payload: subpath === 'walletStates' ? { wallets: results } : { accounts: results },
+      payload: isWalletRoute ? { wallets: results } : { accounts: results },
     };
   }
 
   if (method === 'GET' && subpath === 'transactions') {
     const addrParam = query.get('account');
     const addr = addrParam ? Address.parse(addrParam).toRawString() : undefined;
-    const limit = Number(query.get('limit') ?? 20);
-    const txs = engine.getTransactions({ address: addr, limit });
+    const hashParam = query.get('hash')?.trim() || undefined;
+    const startLt = parseOptionalBigInt(query.get('start_lt'));
+    const endLt = parseOptionalBigInt(query.get('end_lt'));
+    const offset = parseV3Offset(query.get('offset'));
+    const limit = clampV3Limit(query.get('limit'), 20);
+    let txs = engine.getTransactions({ address: addr, limit: 2000 });
+    if (hashParam) {
+      txs = txs.filter((t) => matchesTxHash(t, hashParam));
+    }
+    if (startLt !== undefined) {
+      txs = txs.filter((t) => t.lt >= startLt);
+    }
+    if (endLt !== undefined) {
+      txs = txs.filter((t) => t.lt <= endLt);
+    }
+    txs = txs.slice(offset, offset + limit);
     return {
       status: 200,
       payload: {
@@ -570,8 +689,27 @@ export async function handleToncenterV3Route(
   if (method === 'GET' && subpath === 'traces') {
     const addrParam = query.get('account');
     const addr = addrParam ? Address.parse(addrParam).toRawString() : undefined;
-    const limit = Number(query.get('limit') ?? 20);
-    const traces = engine.getTraces({ address: addr, limit });
+    const traceIds = query
+      .getAll('trace_id')
+      .flatMap((v) => v.split(','))
+      .map((v) => v.trim())
+      .filter(Boolean);
+    const startLt = parseOptionalBigInt(query.get('start_lt'));
+    const endLt = parseOptionalBigInt(query.get('end_lt'));
+    const offset = parseV3Offset(query.get('offset'));
+    const limit = clampV3Limit(query.get('limit'), 20);
+    let traces = engine.getTraces({ address: addr, limit: 500 });
+    if (traceIds.length > 0) {
+      const idSet = new Set(traceIds);
+      traces = traces.filter((tr) => idSet.has(tr.traceId));
+    }
+    if (startLt !== undefined) {
+      traces = traces.filter((tr) => tr.lt >= startLt);
+    }
+    if (endLt !== undefined) {
+      traces = traces.filter((tr) => tr.lt <= endLt);
+    }
+    traces = traces.slice(offset, offset + limit);
     return {
       status: 200,
       payload: {
@@ -616,16 +754,36 @@ export async function handleToncenterV3Route(
   }
 
   if (method === 'GET' && subpath === 'jetton/wallets') {
-    const ownerParam = query.get('owner_address');
-    if (!ownerParam) {
-      return { status: 200, payload: { jetton_wallets: [] } };
+    const walletAddrs = parseAddressList(query, 'address');
+    const ownerAddrs = parseAddressList(query, 'owner_address');
+    const jettonAddrs = parseAddressList(query, 'jetton_address');
+    const offset = parseV3Offset(query.get('offset'));
+    const limit = clampV3Limit(query.get('limit'), 50);
+
+    let wallets =
+      ownerAddrs.length === 1
+        ? engine.getAccountJettons(ownerAddrs[0])
+        : jettonAddrs.length === 1
+          ? engine.getJettonHolders(jettonAddrs[0])
+          : engine.getJettonMasters().flatMap((m) => engine.getJettonHolders(m.address));
+
+    if (walletAddrs.length > 0) {
+      const set = new Set(walletAddrs);
+      wallets = wallets.filter((w) => set.has(w.walletAddress));
     }
-    const ownerRaw = Address.parse(ownerParam).toRawString();
-    const wallets = engine.getAccountJettons(ownerRaw);
+    if (ownerAddrs.length > 0) {
+      const set = new Set(ownerAddrs);
+      wallets = wallets.filter((w) => set.has(w.ownerAddress));
+    }
+    if (jettonAddrs.length > 0) {
+      const set = new Set(jettonAddrs);
+      wallets = wallets.filter((w) => set.has(w.masterAddress));
+    }
+    const page = wallets.slice(offset, offset + limit);
     return {
       status: 200,
       payload: {
-        jetton_wallets: wallets.map((w) => ({
+        jetton_wallets: page.map((w) => ({
           address: w.walletAddress,
           balance: w.balance.toString(),
           owner: w.ownerAddress,
@@ -635,18 +793,74 @@ export async function handleToncenterV3Route(
     };
   }
 
-  if (method === 'GET' && subpath === 'nft/items') {
-    const ownerParam = query.get('owner_address');
-    const colParam = query.get('collection_address');
-    let items = ownerParam
-      ? engine.getAccountNfts(Address.parse(ownerParam).toRawString())
-      : colParam
-        ? engine.getCollectionNfts(Address.parse(colParam).toRawString())
-        : [];
+  if (method === 'GET' && subpath === 'nft/collections') {
+    const colAddrs = parseAddressList(query, 'collection_address');
+    const ownerAddrs = parseAddressList(query, 'owner_address');
+    const offset = parseV3Offset(query.get('offset'));
+    const limit = clampV3Limit(query.get('limit'), 50);
+
+    let collections = engine.getNftCollections();
+    if (colAddrs.length > 0) {
+      const set = new Set(colAddrs);
+      collections = collections.filter((c) => set.has(c.address));
+    }
+    if (ownerAddrs.length > 0) {
+      const set = new Set(ownerAddrs);
+      collections = collections.filter((c) => set.has(c.ownerAddress));
+    }
+    const page = collections.slice(offset, offset + limit);
     return {
       status: 200,
       payload: {
-        nft_items: items.map((n) => ({
+        nft_collections: page.map((c) => ({
+          address: c.address,
+          owner_address: c.ownerAddress,
+          next_item_index: String(c.nextItemIndex),
+          collection_content: {
+            name: c.name,
+            description: c.description,
+            image: c.image,
+          },
+        })),
+      },
+    };
+  }
+
+  if (method === 'GET' && subpath === 'nft/items') {
+    const itemAddrs = parseAddressList(query, 'address');
+    const ownerAddrs = parseAddressList(query, 'owner_address');
+    const colAddrs = parseAddressList(query, 'collection_address');
+    const offset = parseV3Offset(query.get('offset'));
+    const limit = clampV3Limit(query.get('limit'), 50);
+
+    let items =
+      ownerAddrs.length === 1
+        ? engine.getAccountNfts(ownerAddrs[0])
+        : colAddrs.length === 1
+          ? engine.getCollectionNfts(colAddrs[0])
+          : itemAddrs.length > 0
+            ? itemAddrs
+                .map((a) => engine.getNftItem(a))
+                .filter((n): n is NonNullable<typeof n> => Boolean(n))
+            : engine.getNftCollections().flatMap((c) => engine.getCollectionNfts(c.address));
+
+    if (itemAddrs.length > 0) {
+      const set = new Set(itemAddrs);
+      items = items.filter((n) => set.has(n.address));
+    }
+    if (ownerAddrs.length > 0) {
+      const set = new Set(ownerAddrs);
+      items = items.filter((n) => set.has(n.ownerAddress));
+    }
+    if (colAddrs.length > 0) {
+      const set = new Set(colAddrs);
+      items = items.filter((n) => set.has(n.collectionAddress));
+    }
+    const page = items.slice(offset, offset + limit);
+    return {
+      status: 200,
+      payload: {
+        nft_items: page.map((n) => ({
           address: n.address,
           collection_address: n.collectionAddress,
           owner_address: n.ownerAddress,
@@ -662,7 +876,7 @@ export async function handleToncenterV3Route(
     const out = await engine.sendExternalMessage(Buffer.from(boc, 'base64'));
     return {
       status: 200,
-      payload: { message_hash: out.hashBase64, message_hash_norm: out.hash },
+      payload: { message_hash: out.hashBase64, message_hash_norm: out.hashBase64 },
     };
   }
 

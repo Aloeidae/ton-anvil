@@ -36,17 +36,19 @@ export async function attachTonAnvilToPage(
 
   if (opts.tma) {
     const initData = anvil.createTmaInitData(opts.tma);
-    const tmaUser = {
-      id: opts.tma.userId ?? 99281932,
-      first_name: opts.tma.firstName ?? 'Anvil',
-      username: opts.tma.username ?? 'anvil_dev',
-      language_code: 'en',
+    const parsedParams = new URLSearchParams(initData);
+    const rawUser = parsedParams.get('user');
+    const initDataUnsafe: Record<string, unknown> = {
+      query_id: parsedParams.get('query_id') ?? undefined,
+      user: rawUser ? JSON.parse(rawUser) : undefined,
+      auth_date: Number(parsedParams.get('auth_date') ?? anvil.server.engine.getNow()),
+      hash: parsedParams.get('hash') ?? undefined,
     };
     const tmaScript = `(function() {
   window.Telegram = window.Telegram || {};
   window.Telegram.WebApp = {
     initData: ${JSON.stringify(initData)},
-    initDataUnsafe: { user: ${JSON.stringify(tmaUser)}, auth_date: ${anvil.server.engine.getNow()} },
+    initDataUnsafe: ${JSON.stringify(initDataUnsafe)},
     version: '8.0',
     platform: 'tdesktop',
     colorScheme: 'dark',
@@ -64,7 +66,7 @@ export async function attachTonAnvilToPage(
 
   if (opts.interceptManifest !== false && typeof page.route === 'function') {
     const manifestBody = JSON.stringify(anvil.server.bridge.buildManifestJson(anvil.url));
-    await page.route(/tonconnect-manifest\.json$/, async (route) => {
+    await page.route(/tonconnect-manifest\.json(\?.*)?$/, async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',

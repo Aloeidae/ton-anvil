@@ -49,6 +49,8 @@ import type {
   DeployedContractRecord,
   EmulationOutcome,
   GetMethodExecution,
+  IndexedAction,
+  IndexedMessage,
   IndexedTrace,
   IndexedTransaction,
   JettonMasterRecord,
@@ -67,6 +69,9 @@ import type {
 interface SavedSnapshot {
   chain: BlockchainSnapshot;
   indexer: IndexerSnapshotState;
+  wallets: SeededWallet[];
+  nextFault: NextFaultRule | null;
+  blockTimeMs: number;
 }
 
 const DEFAULT_FORK_ENDPOINTS: Record<string, string> = {
@@ -143,10 +148,114 @@ function buildNftItemData(params: {
 function parseSliceAddress(item: TupleItem | undefined): Address | null {
   if (!item || (item.type !== 'slice' && item.type !== 'cell')) return null;
   try {
-    return item.cell.beginParse().loadAddress();
+    return item.cell.beginParse().loadMaybeAddress();
   } catch {
     return null;
   }
+}
+
+function toBigIntSafe(v: unknown): bigint {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number' && Number.isFinite(v)) return BigInt(Math.trunc(v));
+  if (typeof v === 'string' && v.trim() !== '') return BigInt(v);
+  return 0n;
+}
+
+function reviveIndexedMessage(raw: Record<string, unknown>): IndexedMessage {
+  return {
+    hash: String(raw.hash ?? ''),
+    msgType: (raw.msgType as IndexedMessage['msgType']) ?? 'int_msg',
+    source: raw.source === null || raw.source === undefined ? null : String(raw.source),
+    destination: raw.destination === null || raw.destination === undefined ? null : String(raw.destination),
+    value: toBigIntSafe(raw.value),
+    fwdFee: toBigIntSafe(raw.fwdFee),
+    ihrFee: toBigIntSafe(raw.ihrFee),
+    importFee: toBigIntSafe(raw.importFee),
+    createdLt: toBigIntSafe(raw.createdLt),
+    createdAt: Number(raw.createdAt ?? 0),
+    ihrDisabled: Boolean(raw.ihrDisabled),
+    bounce: Boolean(raw.bounce),
+    bounced: Boolean(raw.bounced),
+    opcode: typeof raw.opcode === 'number' ? raw.opcode : null,
+    comment: raw.comment === null || raw.comment === undefined ? null : String(raw.comment),
+    bodyBoc: String(raw.bodyBoc ?? ''),
+    initBoc: raw.initBoc === null || raw.initBoc === undefined ? null : String(raw.initBoc),
+  };
+}
+
+function reviveIndexedTransaction(raw: Record<string, unknown>): IndexedTransaction {
+  return {
+    hash: String(raw.hash ?? ''),
+    hashBase64: String(raw.hashBase64 ?? ''),
+    lt: toBigIntSafe(raw.lt),
+    utime: Number(raw.utime ?? 0),
+    account: String(raw.account ?? ''),
+    origStatus: (raw.origStatus as AccountStatus) ?? 'uninit',
+    endStatus: (raw.endStatus as AccountStatus) ?? 'uninit',
+    endBalance: toBigIntSafe(raw.endBalance),
+    totalFees: toBigIntSafe(raw.totalFees),
+    storageFee: toBigIntSafe(raw.storageFee),
+    computeFee: toBigIntSafe(raw.computeFee),
+    actionFee: toBigIntSafe(raw.actionFee),
+    ...(raw.inMsgOpcode !== undefined ? { inMsgOpcode: String(raw.inMsgOpcode) } : {}),
+    ...(raw.opcodeLabel !== undefined ? { opcodeLabel: String(raw.opcodeLabel) } : {}),
+    ...(raw.gasUsed !== undefined ? { gasUsed: toBigIntSafe(raw.gasUsed) } : {}),
+    ...(raw.gasFees !== undefined ? { gasFees: toBigIntSafe(raw.gasFees) } : {}),
+    ...(raw.totalFwdFees !== undefined ? { totalFwdFees: toBigIntSafe(raw.totalFwdFees) } : {}),
+    computeExitCode: Number(raw.computeExitCode ?? 0),
+    actionResultCode: Number(raw.actionResultCode ?? 0),
+    success: Boolean(raw.success),
+    aborted: Boolean(raw.aborted),
+    destroyed: Boolean(raw.destroyed),
+    inMsg: raw.inMsg && typeof raw.inMsg === 'object' ? reviveIndexedMessage(raw.inMsg as Record<string, unknown>) : null,
+    outMsgs: Array.isArray(raw.outMsgs)
+      ? raw.outMsgs.map((m) => reviveIndexedMessage(m as Record<string, unknown>))
+      : [],
+    rawBoc: String(raw.rawBoc ?? ''),
+    traceId: String(raw.traceId ?? ''),
+    parentHash: raw.parentHash === null || raw.parentHash === undefined ? null : String(raw.parentHash),
+    childrenHashes: Array.isArray(raw.childrenHashes) ? raw.childrenHashes.map(String) : [],
+    blockSeqno: Number(raw.blockSeqno ?? 0),
+  };
+}
+
+function reviveIndexedAction(raw: Record<string, unknown>): IndexedAction {
+  return {
+    type: (raw.type as IndexedAction['type']) ?? 'SmartContractExec',
+    status: raw.status === 'failed' ? 'failed' : 'ok',
+    sender: String(raw.sender ?? ''),
+    recipient: String(raw.recipient ?? ''),
+    amount: toBigIntSafe(raw.amount),
+    ...(raw.comment !== undefined ? { comment: String(raw.comment) } : {}),
+    ...(raw.jettonAddress !== undefined ? { jettonAddress: String(raw.jettonAddress) } : {}),
+    ...(raw.jettonSymbol !== undefined ? { jettonSymbol: String(raw.jettonSymbol) } : {}),
+    ...(raw.jettonName !== undefined ? { jettonName: String(raw.jettonName) } : {}),
+    ...(raw.jettonDecimals !== undefined ? { jettonDecimals: Number(raw.jettonDecimals) } : {}),
+    ...(raw.sendersWallet !== undefined ? { sendersWallet: String(raw.sendersWallet) } : {}),
+    ...(raw.recipientsWallet !== undefined ? { recipientsWallet: String(raw.recipientsWallet) } : {}),
+    ...(raw.nftAddress !== undefined ? { nftAddress: String(raw.nftAddress) } : {}),
+    ...(raw.operation !== undefined ? { operation: String(raw.operation) } : {}),
+    baseTransactions: Array.isArray(raw.baseTransactions) ? raw.baseTransactions.map(String) : [],
+    simpleDescription: String(raw.simpleDescription ?? ''),
+  };
+}
+
+function reviveIndexedTrace(raw: Record<string, unknown>): IndexedTrace {
+  return {
+    traceId: String(raw.traceId ?? ''),
+    rootHash: String(raw.rootHash ?? ''),
+    utime: Number(raw.utime ?? 0),
+    lt: toBigIntSafe(raw.lt),
+    emulated: Boolean(raw.emulated),
+    transactions: Array.isArray(raw.transactions)
+      ? raw.transactions.map((t) => reviveIndexedTransaction(t as Record<string, unknown>))
+      : [],
+    actions: Array.isArray(raw.actions)
+      ? raw.actions.map((a) => reviveIndexedAction(a as Record<string, unknown>))
+      : [],
+    accountsInvolved: Array.isArray(raw.accountsInvolved) ? raw.accountsInvolved.map(String) : [],
+    ...(Array.isArray(raw.balanceDiffs) ? { balanceDiffs: raw.balanceDiffs as TraceBalanceDiff[] } : {}),
+  };
 }
 
 export class SandboxEngine implements ChainEngine {
@@ -163,6 +272,8 @@ export class SandboxEngine implements ChainEngine {
   private initialSnapshot!: SavedSnapshot;
   private nextFault: NextFaultRule | null = null;
   private blockTimeMs = 0;
+  private readonly initialBlockTimeMs: number;
+  private mutationQueue: Promise<void> = Promise.resolve();
 
   private readonly walletCount: number;
   private readonly initialBalance: bigint;
@@ -182,7 +293,8 @@ export class SandboxEngine implements ChainEngine {
     this.forkSpec = opts.fork;
     this.forkBlock = opts.forkBlock;
     this.forkCacheDir = opts.forkCacheDir;
-    this.blockTimeMs = Math.max(0, Math.min(Number(opts.blockTimeMs ?? 0) || 0, 15_000));
+    this.initialBlockTimeMs = Math.max(0, Math.min(Number(opts.blockTimeMs ?? 0) || 0, 15_000));
+    this.blockTimeMs = this.initialBlockTimeMs;
 
     if (opts.fork === 'mainnet') {
       this.network = 'mainnet';
@@ -200,6 +312,32 @@ export class SandboxEngine implements ChainEngine {
     const engine = new SandboxEngine(opts);
     await engine.init();
     return engine;
+  }
+
+  private withMutationLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.mutationQueue;
+    let release!: () => void;
+    this.mutationQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return prev.then(async () => {
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    });
+  }
+
+  private cloneWallets(wallets: SeededWallet[]): SeededWallet[] {
+    return wallets.map((w) => ({ ...w, mnemonic: [...w.mnemonic] }));
+  }
+
+  private rebuildWalletIndex(): void {
+    this.walletByRaw.clear();
+    for (const w of this.wallets) {
+      this.walletByRaw.set(w.rawAddress, w);
+    }
   }
 
   private async init(): Promise<void> {
@@ -233,7 +371,7 @@ export class SandboxEngine implements ChainEngine {
         };
       }
       const remoteClient = this.forkCacheDir
-        ? createCachedRemoteStorageClient(baseClient, this.forkCacheDir, seededSet)
+        ? createCachedRemoteStorageClient(baseClient, this.forkCacheDir, seededSet, endpoint)
         : baseClient;
       this.blockchain = await Blockchain.create({
         storage: new RemoteBlockchainStorage(remoteClient, this.forkBlock),
@@ -264,6 +402,9 @@ export class SandboxEngine implements ChainEngine {
     this.initialSnapshot = {
       chain: this.blockchain.snapshot(),
       indexer: this.indexer.captureState(),
+      wallets: this.cloneWallets(this.wallets),
+      nextFault: null,
+      blockTimeMs: this.initialBlockTimeMs,
     };
   }
 
@@ -390,7 +531,15 @@ export class SandboxEngine implements ChainEngine {
   }
 
   async sendExternalMessage(boc: Buffer): Promise<SendMessageOutcome> {
-    const cell = Cell.fromBoc(boc)[0];
+    return this.withMutationLock(() => this.sendExternalMessageUnlocked(boc));
+  }
+
+  private async sendExternalMessageUnlocked(boc: Buffer): Promise<SendMessageOutcome> {
+    const cells = Cell.fromBoc(boc);
+    if (cells.length === 0) {
+      throw new Error('Empty BOC: expected at least one root cell');
+    }
+    const cell = cells[0];
     const parsed = loadMessage(cell.beginParse());
     const extHash = cell.hash().toString('hex');
 
@@ -437,6 +586,9 @@ export class SandboxEngine implements ChainEngine {
           endBalances.set(addrStr, sc.balance);
         }
         this.indexer.recordTrace(trace, endBalances);
+        if (trace.transactions[0]) {
+          this.indexer.indexExternalMessageHash(extHash, trace.transactions[0]);
+        }
 
         return {
           hash: extHash,
@@ -448,6 +600,8 @@ export class SandboxEngine implements ChainEngine {
 
     if (this.blockTimeMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.blockTimeMs));
+      const deltaSec = Math.max(1, Math.round(this.blockTimeMs / 1000));
+      this.blockchain.now = this.getNow() + deltaSec;
     }
 
     // Capture pre-execution balances of destination, seeded wallets, and known contracts for exact trace diffs.
@@ -508,6 +662,9 @@ export class SandboxEngine implements ChainEngine {
     trace.balanceDiffs = balanceDiffs;
 
     this.indexer.recordTrace(trace, endBalances);
+    if (trace.transactions[0]) {
+      this.indexer.indexExternalMessageHash(extHash, trace.transactions[0]);
+    }
     await this.syncTokenStateFromTrace(trace);
 
     return {
@@ -613,6 +770,20 @@ export class SandboxEngine implements ChainEngine {
       const sc = await this.blockchain.getContract(addr);
       const acc = sc.account.account;
       if (!acc || acc.storage.state.type !== 'active' || !acc.storage.state.state.code) {
+        const trackedJettonWallet = this.indexer.getJettonWallet(addrStr);
+        if (trackedJettonWallet) {
+          this.indexer.upsertJettonWallet({
+            ...trackedJettonWallet,
+            balance: 0n,
+          });
+        }
+        const trackedNft = this.indexer.getNftItem(addrStr);
+        if (trackedNft) {
+          this.indexer.upsertNftItem({
+            ...trackedNft,
+            ownerAddress: '',
+          });
+        }
         continue;
       }
       const codeHash = acc.storage.state.state.code.hash().toString('hex');
@@ -636,11 +807,11 @@ export class SandboxEngine implements ChainEngine {
         if (res.success && res.stack.length >= 3 && res.stack[0]?.type === 'int') {
           const owner = parseSliceAddress(res.stack[1]);
           const minter = parseSliceAddress(res.stack[2]);
-          if (owner && minter) {
+          if (minter) {
             await this.ensureJettonMasterDiscovered(minter);
             this.indexer.upsertJettonWallet({
               walletAddress: addrStr,
-              ownerAddress: owner.toRawString(),
+              ownerAddress: owner ? owner.toRawString() : '',
               masterAddress: minter.toRawString(),
               balance: res.stack[0].value,
             });
@@ -666,19 +837,26 @@ export class SandboxEngine implements ChainEngine {
       ) {
         const res = await this.runGetMethod(addr, 'get_nft_data');
         if (res.success && res.stack.length >= 4 && res.stack[0]?.type === 'int' && res.stack[0].value !== 0n) {
-          const index = res.stack[1]?.type === 'int' ? Number(res.stack[1].value) : 0;
+          const indexBig = res.stack[1]?.type === 'int' ? res.stack[1].value : 0n;
+          const index =
+            indexBig >= 0n && indexBig <= BigInt(Number.MAX_SAFE_INTEGER)
+              ? Number(indexBig)
+              : 0;
           const collectionAddr = parseSliceAddress(res.stack[2]);
           const ownerAddr = parseSliceAddress(res.stack[3]);
-          if (collectionAddr && ownerAddr) {
-            await this.ensureNftCollectionDiscovered(collectionAddr);
-            const existing = this.indexer.getNftItem(addrStr);
-            const colRec = this.indexer.getNftCollection(collectionAddr.toRawString());
+          const existing = this.indexer.getNftItem(addrStr);
+          if (ownerAddr || existing) {
+            const collectionRaw = collectionAddr ? collectionAddr.toRawString() : '';
+            if (collectionAddr) {
+              await this.ensureNftCollectionDiscovered(collectionAddr);
+            }
+            const colRec = collectionRaw ? this.indexer.getNftCollection(collectionRaw) : null;
             this.indexer.upsertNftItem({
               address: addrStr,
-              collectionAddress: collectionAddr.toRawString(),
-              ownerAddress: ownerAddr.toRawString(),
+              collectionAddress: collectionRaw,
+              ownerAddress: ownerAddr ? ownerAddr.toRawString() : '',
               index,
-              name: existing?.name ?? `${colRec?.name ?? 'NFT'} #${index}`,
+              name: existing?.name ?? `${colRec?.name ?? 'NFT'} #${indexBig.toString()}`,
               description: existing?.description ?? colRec?.description ?? '',
               image: existing?.image ?? colRec?.image ?? '',
             });
@@ -689,57 +867,61 @@ export class SandboxEngine implements ChainEngine {
   }
 
   async emulateExternalMessage(boc: Buffer): Promise<EmulationOutcome> {
-    const preSnap = this.blockchain.snapshot();
-    const cell = Cell.fromBoc(boc)[0];
-    const parsed = loadMessage(cell.beginParse());
-
-    const preBalances = new Map<string, bigint>();
-    let trace: IndexedTrace;
-    const balanceDeltas: Record<string, bigint> = {};
-    let totalFees = 0n;
-
-    try {
-      // Collect destination balance before execution if known.
-      if (parsed.info.type === 'external-in' || parsed.info.type === 'internal') {
-        const dest = parsed.info.dest;
-        const sc = await this.blockchain.getContract(dest);
-        preBalances.set(dest.toRawString(), sc.balance);
+    return this.withMutationLock(async () => {
+      const cells = Cell.fromBoc(boc);
+      if (cells.length === 0) {
+        throw new Error('Empty BOC: expected at least one root cell');
       }
+      const preSnap = this.blockchain.snapshot();
+      const cell = cells[0];
+      const parsed = loadMessage(cell.beginParse());
 
-      const result = await this.blockchain.sendMessage(parsed);
-      trace = this.indexer.buildTrace(result.transactions, true);
+      const preBalances = new Map<string, bigint>();
+      let trace: IndexedTrace;
+      const balanceDeltas: Record<string, bigint> = {};
+      let totalFees = 0n;
 
-      for (const addrStr of trace.accountsInvolved) {
-        const afterSc = await this.blockchain.getContract(Address.parse(addrStr));
-        const afterBal = afterSc.balance;
-        for (const tx of trace.transactions) {
-          if (tx.account === addrStr) {
-            tx.endBalance = afterBal;
-          }
+      try {
+        if (parsed.info.type === 'external-in' || parsed.info.type === 'internal') {
+          const dest = parsed.info.dest;
+          const sc = await this.blockchain.getContract(dest);
+          preBalances.set(dest.toRawString(), sc.balance);
         }
-        balanceDeltas[addrStr] = afterBal;
+
+        const result = await this.blockchain.sendMessage(parsed);
+        trace = this.indexer.buildTrace(result.transactions, true);
+
+        for (const addrStr of trace.accountsInvolved) {
+          const afterSc = await this.blockchain.getContract(Address.parse(addrStr));
+          const afterBal = afterSc.balance;
+          for (const tx of trace.transactions) {
+            if (tx.account === addrStr) {
+              tx.endBalance = afterBal;
+            }
+          }
+          balanceDeltas[addrStr] = afterBal;
+        }
+
+        for (const tx of trace.transactions) {
+          totalFees += tx.totalFees;
+        }
+      } finally {
+        await this.blockchain.loadFrom(preSnap);
       }
 
-      for (const tx of trace.transactions) {
-        totalFees += tx.totalFees;
+      for (const addrStr of Object.keys(balanceDeltas)) {
+        const beforeSc = await this.blockchain.getContract(Address.parse(addrStr));
+        balanceDeltas[addrStr] = balanceDeltas[addrStr] - beforeSc.balance;
       }
-    } finally {
-      await this.blockchain.loadFrom(preSnap);
-    }
 
-    // Compute exact delta by reading pre-state after restore for every touched account.
-    for (const addrStr of Object.keys(balanceDeltas)) {
-      const beforeSc = await this.blockchain.getContract(Address.parse(addrStr));
-      balanceDeltas[addrStr] = balanceDeltas[addrStr] - beforeSc.balance;
-    }
-
-    const success = trace.transactions.length > 0 && trace.transactions.every((t) => t.success);
-    return {
-      trace,
-      balanceDeltas,
-      totalFees,
-      success,
-    };
+      const success = trace.transactions.length > 0 && trace.transactions.every((t) => t.success);
+      return {
+        trace,
+        balanceDeltas,
+        totalFees,
+        success,
+      };
+    });
   }
 
   async runGetMethod(
@@ -748,11 +930,13 @@ export class SandboxEngine implements ChainEngine {
     stack: TupleItem[] = [],
   ): Promise<GetMethodExecution> {
     try {
-      const res = await this.blockchain.runGetMethod(address, method, stack, {
+      const trimmed = method.trim();
+      const methodId: string | number = /^-?\d+$/.test(trimmed) ? Number(trimmed) : method;
+      const res = await this.blockchain.runGetMethod(address, methodId, stack, {
         now: this.getNow(),
       });
       return {
-        success: res.exitCode === 0,
+        success: res.exitCode === 0 || res.exitCode === 1,
         exitCode: res.exitCode,
         gasUsed: Number(res.gasUsed),
         stack: res.stack,
@@ -772,45 +956,61 @@ export class SandboxEngine implements ChainEngine {
     walletIndex: number,
     messages: OutgoingWalletMessage[],
   ): Promise<SendMessageOutcome> {
-    const wallet = this.wallets[walletIndex];
-    if (!wallet) {
-      throw new Error(`Wallet index ${walletIndex} out of range (0..${this.wallets.length - 1})`);
-    }
+    return this.withMutationLock(async () => {
+      const wallet = this.wallets[walletIndex];
+      if (!wallet) {
+        throw new Error(`Wallet index ${walletIndex} out of range (0..${this.wallets.length - 1})`);
+      }
 
-    let seqno = 0;
-    const seqRes = await this.runGetMethod(wallet.address, 'seqno');
-    if (seqRes.success && seqRes.stack.length > 0 && seqRes.stack[0].type === 'int') {
-      seqno = Number(seqRes.stack[0].value);
-    }
+      let seqno = 0;
+      const seqRes = await this.runGetMethod(wallet.address, 'seqno');
+      if (seqRes.success && seqRes.stack.length > 0 && seqRes.stack[0].type === 'int') {
+        seqno = Number(seqRes.stack[0].value);
+      }
 
-    const extCell = buildSignedExternalTransfer({
-      wallet,
-      globalId: this.globalId,
-      seqno,
-      messages,
-      timeout: this.getNow() + 300,
+      const extCell = buildSignedExternalTransfer({
+        wallet,
+        globalId: this.globalId,
+        seqno,
+        messages,
+        timeout: this.getNow() + 300,
+      });
+      return this.sendExternalMessageUnlocked(extCell.toBoc());
     });
-    return this.sendExternalMessage(extCell.toBoc());
   }
 
   async fund(address: Address, amountNanoton: bigint): Promise<AccountSnapshot> {
-    const current = await this.getAccount(address);
-    return this.setBalance(address, current.balance + amountNanoton);
+    return this.withMutationLock(async () => {
+      const current = await this.getAccount(address);
+      return this.setBalanceUnlocked(address, current.balance + amountNanoton);
+    });
   }
 
   async setBalance(address: Address, balanceNanoton: bigint): Promise<AccountSnapshot> {
+    return this.withMutationLock(() => this.setBalanceUnlocked(address, balanceNanoton));
+  }
+
+  private async setBalanceUnlocked(address: Address, balanceNanoton: bigint): Promise<AccountSnapshot> {
+    if (balanceNanoton < 0n) {
+      throw new Error(`Balance cannot be negative: ${balanceNanoton}`);
+    }
     const sc = await this.blockchain.getContract(address);
-    const acc = sc.account.account;
-    if (acc && acc.storage.state.type === 'active' && acc.storage.state.state.code && acc.storage.state.state.data) {
-      await this.blockchain.setShardAccount(
-        address,
-        createShardAccount({
-          address,
-          code: acc.storage.state.state.code,
-          data: acc.storage.state.state.data,
-          balance: balanceNanoton,
-        }),
-      );
+    const existingShard = sc.account;
+    const existingAcc = existingShard.account;
+    if (existingAcc) {
+      await this.blockchain.setShardAccount(address, {
+        ...existingShard,
+        account: {
+          ...existingAcc,
+          storage: {
+            ...existingAcc.storage,
+            balance: {
+              ...existingAcc.storage.balance,
+              coins: balanceNanoton,
+            },
+          },
+        },
+      });
     } else {
       const empty = createEmptyShardAccount(address);
       empty.account = {
@@ -821,7 +1021,7 @@ export class SandboxEngine implements ChainEngine {
           lastPaid: this.getNow(),
         },
         storage: {
-          lastTransLt: sc.account.lastTransactionLt,
+          lastTransLt: existingShard.lastTransactionLt,
           balance: { coins: balanceNanoton },
           state: { type: 'uninit' },
         },
@@ -836,39 +1036,47 @@ export class SandboxEngine implements ChainEngine {
     code: Cell | null,
     data: Cell | null,
   ): Promise<AccountSnapshot> {
-    const current = await this.getAccount(address);
-    if (!code || !data) {
-      const empty = createEmptyShardAccount(address);
-      await this.blockchain.setShardAccount(address, empty);
-      return this.getAccount(address);
-    }
-    await this.blockchain.setShardAccount(
-      address,
-      createShardAccount({
+    return this.withMutationLock(async () => {
+      const current = await this.getAccount(address);
+      if (!code || !data) {
+        const empty = createEmptyShardAccount(address);
+        await this.blockchain.setShardAccount(address, empty);
+        return this.getAccount(address);
+      }
+      await this.blockchain.setShardAccount(
         address,
-        code,
-        data,
-        balance: current.balance > 0n ? current.balance : toNano('1'),
-      }),
-    );
-    if (!this.walletByRaw.has(address.toRawString())) {
-      this.indexer.registerDeployedContract({
-        rawAddress: address.toRawString(),
-        friendlyAddress: address.toString({ testOnly: this.globalId === -3, bounceable: true }),
-        deployedAt: this.getNow(),
-        codeHash: code.hash().toString('hex'),
-      });
-    }
-    return this.getAccount(address);
+        createShardAccount({
+          address,
+          code,
+          data,
+          balance: current.balance > 0n ? current.balance : toNano('1'),
+        }),
+      );
+      if (!this.walletByRaw.has(address.toRawString())) {
+        this.indexer.registerDeployedContract({
+          rawAddress: address.toRawString(),
+          friendlyAddress: address.toString({ testOnly: this.globalId === -3, bounceable: true }),
+          deployedAt: this.getNow(),
+          codeHash: code.hash().toString('hex'),
+        });
+      }
+      return this.getAccount(address);
+    });
   }
 
   increaseTime(seconds: number): number {
+    if (!Number.isFinite(seconds) || !Number.isInteger(seconds) || seconds < 0) {
+      throw new Error(`Invalid time increment: ${seconds}`);
+    }
     const next = this.getNow() + seconds;
     this.blockchain.now = next;
     return next;
   }
 
   setTime(unixSeconds: number): number {
+    if (!Number.isFinite(unixSeconds) || !Number.isInteger(unixSeconds) || unixSeconds < 0) {
+      throw new Error(`Invalid unix timestamp: ${unixSeconds}`);
+    }
     this.blockchain.now = unixSeconds;
     return unixSeconds;
   }
@@ -905,34 +1113,36 @@ export class SandboxEngine implements ChainEngine {
     version?: WalletVersion;
     balanceTon?: number;
   }): Promise<SeededWallet> {
-    const version = params?.version ?? this.walletVersion;
-    if (version !== 'v4r2' && version !== 'v5r1') {
-      throw new Error(`Unsupported wallet version: ${String(version)}`);
-    }
-    const index = this.wallets.length;
-    const balance =
-      params?.balanceTon !== undefined
-        ? toNano(String(params.balanceTon))
-        : this.initialBalance;
-    const wallet = await deriveWalletAtIndex({
-      index,
-      version,
-      globalId: this.globalId,
-      mnemonic: this.mnemonic,
+    return this.withMutationLock(async () => {
+      const version = params?.version ?? this.walletVersion;
+      if (version !== 'v4r2' && version !== 'v5r1') {
+        throw new Error(`Unsupported wallet version: ${String(version)}`);
+      }
+      const index = this.wallets.length;
+      const balance =
+        params?.balanceTon !== undefined
+          ? toNano(String(params.balanceTon))
+          : this.initialBalance;
+      const wallet = await deriveWalletAtIndex({
+        index,
+        version,
+        globalId: this.globalId,
+        mnemonic: this.mnemonic,
+      });
+      const contract = createWalletContract(wallet, this.globalId);
+      await this.blockchain.setShardAccount(
+        wallet.address,
+        createShardAccount({
+          address: wallet.address,
+          code: contract.init.code,
+          data: contract.init.data,
+          balance,
+        }),
+      );
+      this.wallets.push(wallet);
+      this.walletByRaw.set(wallet.rawAddress, wallet);
+      return wallet;
     });
-    const contract = createWalletContract(wallet, this.globalId);
-    await this.blockchain.setShardAccount(
-      wallet.address,
-      createShardAccount({
-        address: wallet.address,
-        code: contract.init.code,
-        data: contract.init.data,
-        balance,
-      }),
-    );
-    this.wallets.push(wallet);
-    this.walletByRaw.set(wallet.rawAddress, wallet);
-    return wallet;
   }
 
   snapshot(): string {
@@ -940,27 +1150,37 @@ export class SandboxEngine implements ChainEngine {
     this.snapshots.set(id, {
       chain: this.blockchain.snapshot(),
       indexer: this.indexer.captureState(),
+      wallets: this.cloneWallets(this.wallets),
+      nextFault: this.nextFault ? { ...this.nextFault } : null,
+      blockTimeMs: this.blockTimeMs,
     });
     return id;
   }
 
   async revert(snapshotId: string): Promise<boolean> {
-    const saved = this.snapshots.get(snapshotId);
-    if (!saved) return false;
-    await this.blockchain.loadFrom(saved.chain);
-    this.indexer.restoreState(saved.indexer);
-    return true;
+    return this.withMutationLock(async () => {
+      const saved = this.snapshots.get(snapshotId);
+      if (!saved) return false;
+      await this.blockchain.loadFrom(saved.chain);
+      this.indexer.restoreState(saved.indexer);
+      this.wallets = this.cloneWallets(saved.wallets);
+      this.rebuildWalletIndex();
+      this.nextFault = saved.nextFault ? { ...saved.nextFault } : null;
+      this.blockTimeMs = saved.blockTimeMs;
+      return true;
+    });
   }
 
   async reset(): Promise<void> {
-    await this.blockchain.loadFrom(this.initialSnapshot.chain);
-    this.indexer.restoreState(this.initialSnapshot.indexer);
-    this.wallets = this.wallets.slice(0, this.walletCount);
-    this.walletByRaw.clear();
-    for (const w of this.wallets) {
-      this.walletByRaw.set(w.rawAddress, w);
-    }
-    this.snapshots.clear();
+    return this.withMutationLock(async () => {
+      await this.blockchain.loadFrom(this.initialSnapshot.chain);
+      this.indexer.restoreState(this.initialSnapshot.indexer);
+      this.wallets = this.cloneWallets(this.initialSnapshot.wallets);
+      this.rebuildWalletIndex();
+      this.nextFault = null;
+      this.blockTimeMs = this.initialBlockTimeMs;
+      this.snapshots.clear();
+    });
   }
 
   exportSnapshot(): string {
@@ -971,6 +1191,8 @@ export class SandboxEngine implements ChainEngine {
         version: 1,
         now: this.getNow(),
         globalId: this.globalId,
+        blockTimeMs: this.blockTimeMs,
+        wallets: this.wallets.map((w) => ({ index: w.index, version: w.version })),
         chain: serializable,
         indexer: idx,
       },
@@ -980,89 +1202,122 @@ export class SandboxEngine implements ChainEngine {
   }
 
   async importSnapshot(json: string): Promise<void> {
-    const parsed = JSON.parse(json) as {
-      now?: number;
-      chain: Parameters<typeof snapshotFromSerializable>[0];
-      indexer?: {
-        seqno?: number;
-        jettonMasters?: Array<Record<string, unknown>>;
-        jettonWallets?: Array<Record<string, unknown>>;
-        nftCollections?: NftCollectionRecord[];
-        nftItems?: NftItemRecord[];
-        deployedContracts?: DeployedContractRecord[];
-        contractLabels?: Record<string, string>;
+    return this.withMutationLock(async () => {
+      const parsed = JSON.parse(json) as {
+        now?: number;
+        blockTimeMs?: number;
+        wallets?: Array<{ index: number; version: WalletVersion }>;
+        chain: Parameters<typeof snapshotFromSerializable>[0];
+        indexer?: {
+          seqno?: number;
+          transactions?: Array<Record<string, unknown>>;
+          traces?: Array<Record<string, unknown>>;
+          jettonMasters?: Array<Record<string, unknown>>;
+          jettonWallets?: Array<Record<string, unknown>>;
+          nftCollections?: NftCollectionRecord[];
+          nftItems?: NftItemRecord[];
+          deployedContracts?: DeployedContractRecord[];
+          contractLabels?: Record<string, string>;
+        };
       };
-    };
-    const chainSnap = snapshotFromSerializable(parsed.chain);
-    await this.blockchain.loadFrom(chainSnap);
-    if (typeof parsed.now === 'number') {
-      this.blockchain.now = parsed.now;
-    }
-    this.indexer.clear();
-    if (typeof parsed.indexer?.seqno === 'number') {
-      this.indexer.setSeqno(parsed.indexer.seqno);
-    }
-    if (parsed.indexer?.contractLabels) {
-      for (const [rawAddr, label] of Object.entries(parsed.indexer.contractLabels)) {
-        try {
-          const a = Address.parse(rawAddr);
-          this.indexer.labelContract(
-            a.toRawString(),
-            a.toString({ testOnly: this.globalId === -3, bounceable: true }),
-            String(label),
-            this.getNow(),
+      const chainSnap = snapshotFromSerializable(parsed.chain);
+      await this.blockchain.loadFrom(chainSnap);
+      if (typeof parsed.now === 'number') {
+        this.blockchain.now = parsed.now;
+      }
+      if (typeof parsed.blockTimeMs === 'number') {
+        this.blockTimeMs = Math.max(0, Math.min(Math.floor(parsed.blockTimeMs), 15_000));
+      }
+      this.snapshots.clear();
+      this.nextFault = null;
+
+      if (Array.isArray(parsed.wallets) && parsed.wallets.length > 0) {
+        const reconciled: SeededWallet[] = [];
+        for (const w of parsed.wallets) {
+          const version: WalletVersion = w.version === 'v5r1' ? 'v5r1' : 'v4r2';
+          reconciled.push(
+            await deriveWalletAtIndex({
+              index: Number(w.index),
+              version,
+              globalId: this.globalId,
+              mnemonic: this.mnemonic,
+            }),
           );
-        } catch {
-          // Skip malformed address entry.
+        }
+        this.wallets = reconciled;
+      } else {
+        this.wallets = this.cloneWallets(this.initialSnapshot.wallets);
+      }
+      this.rebuildWalletIndex();
+
+      const transactions = Array.isArray(parsed.indexer?.transactions)
+        ? parsed.indexer.transactions.map((t) => reviveIndexedTransaction(t))
+        : [];
+      const traces = Array.isArray(parsed.indexer?.traces)
+        ? parsed.indexer.traces.map((tr) => reviveIndexedTrace(tr))
+        : [];
+      const jettonMasters: JettonMasterRecord[] = Array.isArray(parsed.indexer?.jettonMasters)
+        ? parsed.indexer.jettonMasters.map((j) => ({
+            address: String(j.address),
+            adminAddress: String(j.adminAddress),
+            name: String(j.name),
+            symbol: String(j.symbol),
+            decimals: Number(j.decimals),
+            image: String(j.image ?? ''),
+            description: String(j.description ?? ''),
+            totalSupply: toBigIntSafe(j.totalSupply),
+            mintable: Boolean(j.mintable),
+          }))
+        : [];
+      const jettonWallets: JettonWalletRecord[] = Array.isArray(parsed.indexer?.jettonWallets)
+        ? parsed.indexer.jettonWallets.map((w) => ({
+            walletAddress: String(w.walletAddress),
+            ownerAddress: String(w.ownerAddress),
+            masterAddress: String(w.masterAddress),
+            balance: toBigIntSafe(w.balance),
+          }))
+        : [];
+      const nftCollections: NftCollectionRecord[] = Array.isArray(parsed.indexer?.nftCollections)
+        ? parsed.indexer.nftCollections.map((c) => ({ ...c }))
+        : [];
+      const nftItems: NftItemRecord[] = Array.isArray(parsed.indexer?.nftItems)
+        ? parsed.indexer.nftItems.map((n) => ({ ...n }))
+        : [];
+      const deployedContracts: DeployedContractRecord[] = Array.isArray(parsed.indexer?.deployedContracts)
+        ? parsed.indexer.deployedContracts.map((c) => ({
+            rawAddress: String(c.rawAddress),
+            friendlyAddress: String(c.friendlyAddress),
+            deployedAt: Number(c.deployedAt ?? this.getNow()),
+            ...(c.label ? { label: String(c.label) } : {}),
+            ...(c.codeHash ? { codeHash: String(c.codeHash) } : {}),
+          }))
+        : [];
+      const contractLabels: Record<string, string> = {};
+      if (parsed.indexer?.contractLabels) {
+        for (const [rawAddr, label] of Object.entries(parsed.indexer.contractLabels)) {
+          try {
+            const a = Address.parse(rawAddr);
+            contractLabels[a.toRawString()] = String(label);
+          } catch {
+            // Skip malformed address entry.
+          }
         }
       }
-    }
-    if (parsed.indexer?.deployedContracts) {
-      for (const c of parsed.indexer.deployedContracts) {
-        this.indexer.registerDeployedContract({
-          rawAddress: String(c.rawAddress),
-          friendlyAddress: String(c.friendlyAddress),
-          deployedAt: Number(c.deployedAt ?? this.getNow()),
-          ...(c.label ? { label: String(c.label) } : {}),
-          ...(c.codeHash ? { codeHash: String(c.codeHash) } : {}),
-        });
-      }
-    }
-    if (parsed.indexer?.jettonMasters) {
-      for (const j of parsed.indexer.jettonMasters) {
-        this.indexer.registerJettonMaster({
-          address: String(j.address),
-          adminAddress: String(j.adminAddress),
-          name: String(j.name),
-          symbol: String(j.symbol),
-          decimals: Number(j.decimals),
-          image: String(j.image ?? ''),
-          description: String(j.description ?? ''),
-          totalSupply: BigInt(String(j.totalSupply ?? '0')),
-          mintable: Boolean(j.mintable),
-        });
-      }
-    }
-    if (parsed.indexer?.jettonWallets) {
-      for (const w of parsed.indexer.jettonWallets) {
-        this.indexer.upsertJettonWallet({
-          walletAddress: String(w.walletAddress),
-          ownerAddress: String(w.ownerAddress),
-          masterAddress: String(w.masterAddress),
-          balance: BigInt(String(w.balance ?? '0')),
-        });
-      }
-    }
-    if (parsed.indexer?.nftCollections) {
-      for (const c of parsed.indexer.nftCollections) {
-        this.indexer.registerNftCollection(c);
-      }
-    }
-    if (parsed.indexer?.nftItems) {
-      for (const n of parsed.indexer.nftItems) {
-        this.indexer.upsertNftItem(n);
-      }
-    }
+
+      this.indexer.restoreState({
+        transactions,
+        traces,
+        jettonMasters,
+        jettonWallets,
+        nftCollections,
+        nftItems,
+        deployedContracts,
+        contractLabels,
+        seqno: typeof parsed.indexer?.seqno === 'number' && parsed.indexer.seqno >= 1
+          ? Math.floor(parsed.indexer.seqno)
+          : 1,
+      });
+    });
   }
 
   async deployMockJetton(params: {
@@ -1073,50 +1328,52 @@ export class SandboxEngine implements ChainEngine {
     image?: string;
     description?: string;
   }): Promise<JettonMasterRecord> {
-    const admin = params.adminAddress ?? this.wallets[0].address;
-    const minterCode = jettonMinterCode();
-    const walletCode = jettonWalletCode();
-    const contentCell = beginCell()
-      .storeUint(0x01, 8)
-      .storeStringTail(`ton-anvil://jetton/${params.symbol}/${params.name}`)
-      .endCell();
-    const dataCell = buildJettonMinterData({
-      totalSupply: 0n,
-      adminAddress: admin,
-      content: contentCell,
-      walletCode,
-    });
-    const addr = contractAddress(0, { code: minterCode, data: dataCell });
-    await this.blockchain.setShardAccount(
-      addr,
-      createShardAccount({
-        address: addr,
-        code: minterCode,
-        data: dataCell,
-        balance: toNano('1'),
-      }),
-    );
+    return this.withMutationLock(async () => {
+      const admin = params.adminAddress ?? this.wallets[0].address;
+      const minterCode = jettonMinterCode();
+      const walletCode = jettonWalletCode();
+      const contentCell = beginCell()
+        .storeUint(0x01, 8)
+        .storeStringTail(`ton-anvil://jetton/${params.symbol}/${params.name}`)
+        .endCell();
+      const dataCell = buildJettonMinterData({
+        totalSupply: 0n,
+        adminAddress: admin,
+        content: contentCell,
+        walletCode,
+      });
+      const addr = contractAddress(0, { code: minterCode, data: dataCell });
+      await this.blockchain.setShardAccount(
+        addr,
+        createShardAccount({
+          address: addr,
+          code: minterCode,
+          data: dataCell,
+          balance: toNano('1'),
+        }),
+      );
 
-    const record: JettonMasterRecord = {
-      address: addr.toRawString(),
-      adminAddress: admin.toRawString(),
-      name: params.name,
-      symbol: params.symbol,
-      decimals: params.decimals ?? 9,
-      image: params.image ?? '',
-      description: params.description ?? `${params.name} mock jetton on ton-anvil`,
-      totalSupply: 0n,
-      mintable: true,
-    };
-    this.indexer.registerJettonMaster(record);
-    this.indexer.registerDeployedContract({
-      rawAddress: addr.toRawString(),
-      friendlyAddress: addr.toString({ testOnly: this.globalId === -3, bounceable: true }),
-      label: `Jetton: ${params.symbol}`,
-      deployedAt: this.getNow(),
-      codeHash: minterCode.hash().toString('hex'),
+      const record: JettonMasterRecord = {
+        address: addr.toRawString(),
+        adminAddress: admin.toRawString(),
+        name: params.name,
+        symbol: params.symbol,
+        decimals: params.decimals ?? 9,
+        image: params.image ?? '',
+        description: params.description ?? `${params.name} mock jetton on ton-anvil`,
+        totalSupply: 0n,
+        mintable: true,
+      };
+      this.indexer.registerJettonMaster(record);
+      this.indexer.registerDeployedContract({
+        rawAddress: addr.toRawString(),
+        friendlyAddress: addr.toString({ testOnly: this.globalId === -3, bounceable: true }),
+        label: `Jetton: ${params.symbol}`,
+        deployedAt: this.getNow(),
+        codeHash: minterCode.hash().toString('hex'),
+      });
+      return record;
     });
-    return record;
   }
 
   async mintMockJetton(
@@ -1124,87 +1381,89 @@ export class SandboxEngine implements ChainEngine {
     recipient: Address,
     amount: bigint,
   ): Promise<JettonWalletRecord> {
-    const masterRaw = masterAddress.toRawString();
-    const master = this.indexer.getJettonMaster(masterRaw);
-    if (!master) {
-      throw new Error(`Mock jetton master not found: ${masterRaw}`);
-    }
+    return this.withMutationLock(async () => {
+      const masterRaw = masterAddress.toRawString();
+      const master = this.indexer.getJettonMaster(masterRaw);
+      if (!master) {
+        throw new Error(`Mock jetton master not found: ${masterRaw}`);
+      }
 
-    const walletCode = jettonWalletCode();
-    const ownerRaw = recipient.toRawString();
-    const zeroWalletData = buildJettonWalletData({
-      balance: 0n,
-      ownerAddress: recipient,
-      minterAddress: masterAddress,
-      walletCode,
-    });
-    const walletAddr = contractAddress(0, { code: walletCode, data: zeroWalletData });
-
-    let currentBal = 0n;
-    const existingRes = await this.runGetMethod(walletAddr, 'get_wallet_data');
-    if (existingRes.success && existingRes.stack[0]?.type === 'int') {
-      currentBal = existingRes.stack[0].value;
-    } else {
-      const existing = this.indexer
-        .getAccountJettons(ownerRaw)
-        .find((w) => w.masterAddress === masterRaw);
-      currentBal = existing?.balance ?? 0n;
-    }
-    const nextBalance = currentBal + amount;
-
-    const walletData = buildJettonWalletData({
-      balance: nextBalance,
-      ownerAddress: recipient,
-      minterAddress: masterAddress,
-      walletCode,
-    });
-    const existingWalletSc = await this.blockchain.getContract(walletAddr);
-    const walletTonBal = existingWalletSc.balance > toNano('0.2') ? existingWalletSc.balance : toNano('0.2');
-    await this.blockchain.setShardAccount(
-      walletAddr,
-      createShardAccount({
-        address: walletAddr,
-        code: walletCode,
-        data: walletData,
-        balance: walletTonBal,
-      }),
-    );
-
-    master.totalSupply += amount;
-    const masterSc = await this.blockchain.getContract(masterAddress);
-    const masterAcc = masterSc.account.account;
-    if (masterAcc && masterAcc.storage.state.type === 'active' && masterAcc.storage.state.state.data) {
-      const ds = masterAcc.storage.state.state.data.beginParse();
-      ds.loadCoins();
-      const adminAddress = ds.loadAddress();
-      const content = ds.loadRef();
-      const storedWalletCode = ds.loadRef();
-      const updatedMasterData = buildJettonMinterData({
-        totalSupply: master.totalSupply,
-        adminAddress,
-        content,
-        walletCode: storedWalletCode,
+      const walletCode = jettonWalletCode();
+      const ownerRaw = recipient.toRawString();
+      const zeroWalletData = buildJettonWalletData({
+        balance: 0n,
+        ownerAddress: recipient,
+        minterAddress: masterAddress,
+        walletCode,
       });
+      const walletAddr = contractAddress(0, { code: walletCode, data: zeroWalletData });
+
+      let currentBal = 0n;
+      const existingRes = await this.runGetMethod(walletAddr, 'get_wallet_data');
+      if (existingRes.success && existingRes.stack[0]?.type === 'int') {
+        currentBal = existingRes.stack[0].value;
+      } else {
+        const existing = this.indexer
+          .getAccountJettons(ownerRaw)
+          .find((w) => w.masterAddress === masterRaw);
+        currentBal = existing?.balance ?? 0n;
+      }
+      const nextBalance = currentBal + amount;
+
+      const walletData = buildJettonWalletData({
+        balance: nextBalance,
+        ownerAddress: recipient,
+        minterAddress: masterAddress,
+        walletCode,
+      });
+      const existingWalletSc = await this.blockchain.getContract(walletAddr);
+      const walletTonBal = existingWalletSc.balance > toNano('0.2') ? existingWalletSc.balance : toNano('0.2');
       await this.blockchain.setShardAccount(
-        masterAddress,
+        walletAddr,
         createShardAccount({
-          address: masterAddress,
-          code: masterAcc.storage.state.state.code ?? jettonMinterCode(),
-          data: updatedMasterData,
-          balance: masterSc.balance,
+          address: walletAddr,
+          code: walletCode,
+          data: walletData,
+          balance: walletTonBal,
         }),
       );
-    }
-    this.indexer.registerJettonMaster(master);
 
-    const record: JettonWalletRecord = {
-      walletAddress: walletAddr.toRawString(),
-      ownerAddress: ownerRaw,
-      masterAddress: masterRaw,
-      balance: nextBalance,
-    };
-    this.indexer.upsertJettonWallet(record);
-    return record;
+      master.totalSupply += amount;
+      const masterSc = await this.blockchain.getContract(masterAddress);
+      const masterAcc = masterSc.account.account;
+      if (masterAcc && masterAcc.storage.state.type === 'active' && masterAcc.storage.state.state.data) {
+        const ds = masterAcc.storage.state.state.data.beginParse();
+        ds.loadCoins();
+        const adminAddress = ds.loadAddress();
+        const content = ds.loadRef();
+        const storedWalletCode = ds.loadRef();
+        const updatedMasterData = buildJettonMinterData({
+          totalSupply: master.totalSupply,
+          adminAddress,
+          content,
+          walletCode: storedWalletCode,
+        });
+        await this.blockchain.setShardAccount(
+          masterAddress,
+          createShardAccount({
+            address: masterAddress,
+            code: masterAcc.storage.state.state.code ?? jettonMinterCode(),
+            data: updatedMasterData,
+            balance: masterSc.balance,
+          }),
+        );
+      }
+      this.indexer.registerJettonMaster(master);
+
+      const record: JettonWalletRecord = {
+        walletAddress: walletAddr.toRawString(),
+        ownerAddress: ownerRaw,
+        masterAddress: masterRaw,
+        balance: nextBalance,
+      };
+      this.indexer.upsertJettonWallet(record);
+      return record;
+    });
   }
 
   async deployMockNftCollection(params: {
@@ -1213,48 +1472,50 @@ export class SandboxEngine implements ChainEngine {
     ownerAddress?: Address;
     image?: string;
   }): Promise<NftCollectionRecord> {
-    const owner = params.ownerAddress ?? this.wallets[0].address;
-    const colCode = nftCollectionCode();
-    const itemCode = nftItemCode();
-    const contentCell = beginCell()
-      .storeUint(0x01, 8)
-      .storeStringTail(params.name)
-      .endCell();
-    const dataCell = buildNftCollectionData({
-      ownerAddress: owner,
-      nextItemIndex: 0n,
-      content: contentCell,
-      itemCode,
-    });
-    const addr = contractAddress(0, { code: colCode, data: dataCell });
-    await this.blockchain.setShardAccount(
-      addr,
-      createShardAccount({
-        address: addr,
-        code: colCode,
-        data: dataCell,
-        balance: toNano('1'),
-      }),
-    );
+    return this.withMutationLock(async () => {
+      const owner = params.ownerAddress ?? this.wallets[0].address;
+      const colCode = nftCollectionCode();
+      const itemCode = nftItemCode();
+      const contentCell = beginCell()
+        .storeUint(0x01, 8)
+        .storeStringTail(params.name)
+        .endCell();
+      const dataCell = buildNftCollectionData({
+        ownerAddress: owner,
+        nextItemIndex: 0n,
+        content: contentCell,
+        itemCode,
+      });
+      const addr = contractAddress(0, { code: colCode, data: dataCell });
+      await this.blockchain.setShardAccount(
+        addr,
+        createShardAccount({
+          address: addr,
+          code: colCode,
+          data: dataCell,
+          balance: toNano('1'),
+        }),
+      );
 
-    const record: NftCollectionRecord = {
-      address: addr.toRawString(),
-      ownerAddress: owner.toRawString(),
-      name: params.name,
-      description: params.description ?? `${params.name} mock NFT collection`,
-      image: params.image ?? '',
-      nextItemIndex: 0,
-      rawContentBoc: contentCell.toBoc().toString('hex'),
-    };
-    this.indexer.registerNftCollection(record);
-    this.indexer.registerDeployedContract({
-      rawAddress: addr.toRawString(),
-      friendlyAddress: addr.toString({ testOnly: this.globalId === -3, bounceable: true }),
-      label: `NFT Collection: ${params.name}`,
-      deployedAt: this.getNow(),
-      codeHash: colCode.hash().toString('hex'),
+      const record: NftCollectionRecord = {
+        address: addr.toRawString(),
+        ownerAddress: owner.toRawString(),
+        name: params.name,
+        description: params.description ?? `${params.name} mock NFT collection`,
+        image: params.image ?? '',
+        nextItemIndex: 0,
+        rawContentBoc: contentCell.toBoc().toString('hex'),
+      };
+      this.indexer.registerNftCollection(record);
+      this.indexer.registerDeployedContract({
+        rawAddress: addr.toRawString(),
+        friendlyAddress: addr.toString({ testOnly: this.globalId === -3, bounceable: true }),
+        label: `NFT Collection: ${params.name}`,
+        deployedAt: this.getNow(),
+        codeHash: colCode.hash().toString('hex'),
+      });
+      return record;
     });
-    return record;
   }
 
   async mintMockNft(
@@ -1262,71 +1523,73 @@ export class SandboxEngine implements ChainEngine {
     owner: Address,
     metadata?: { name?: string; description?: string; image?: string },
   ): Promise<NftItemRecord> {
-    const colRaw = collectionAddress.toRawString();
-    const col = this.indexer.getNftCollection(colRaw);
-    if (!col) {
-      throw new Error(`Mock NFT collection not found: ${colRaw}`);
-    }
+    return this.withMutationLock(async () => {
+      const colRaw = collectionAddress.toRawString();
+      const col = this.indexer.getNftCollection(colRaw);
+      if (!col) {
+        throw new Error(`Mock NFT collection not found: ${colRaw}`);
+      }
 
-    const idx = col.nextItemIndex;
-    const itemCode = nftItemCode();
-    const initData = buildNftItemInitData(BigInt(idx), collectionAddress);
-    const itemAddr = contractAddress(0, { code: itemCode, data: initData });
-    const itemName = metadata?.name ?? `${col.name} #${idx}`;
-    const itemContent = beginCell().storeUint(0x01, 8).storeStringTail(itemName).endCell();
-    const dataCell = buildNftItemData({
-      index: BigInt(idx),
-      collectionAddress,
-      ownerAddress: owner,
-      content: itemContent,
-    });
-    await this.blockchain.setShardAccount(
-      itemAddr,
-      createShardAccount({
-        address: itemAddr,
-        code: itemCode,
-        data: dataCell,
-        balance: toNano('0.2'),
-      }),
-    );
-
-    col.nextItemIndex += 1;
-    const colSc = await this.blockchain.getContract(collectionAddress);
-    const colAcc = colSc.account.account;
-    if (colAcc && colAcc.storage.state.type === 'active' && colAcc.storage.state.state.data) {
-      const ds = colAcc.storage.state.state.data.beginParse();
-      const ownerAddress = ds.loadAddress();
-      ds.loadUint(64);
-      const content = ds.loadRef();
-      const storedItemCode = ds.loadRef();
-      await this.blockchain.setShardAccount(
+      const idx = col.nextItemIndex;
+      const itemCode = nftItemCode();
+      const initData = buildNftItemInitData(BigInt(idx), collectionAddress);
+      const itemAddr = contractAddress(0, { code: itemCode, data: initData });
+      const itemName = metadata?.name ?? `${col.name} #${idx}`;
+      const itemContent = beginCell().storeUint(0x01, 8).storeStringTail(itemName).endCell();
+      const dataCell = buildNftItemData({
+        index: BigInt(idx),
         collectionAddress,
+        ownerAddress: owner,
+        content: itemContent,
+      });
+      await this.blockchain.setShardAccount(
+        itemAddr,
         createShardAccount({
-          address: collectionAddress,
-          code: colAcc.storage.state.state.code ?? nftCollectionCode(),
-          data: buildNftCollectionData({
-            ownerAddress,
-            nextItemIndex: BigInt(col.nextItemIndex),
-            content,
-            itemCode: storedItemCode,
-          }),
-          balance: colSc.balance,
+          address: itemAddr,
+          code: itemCode,
+          data: dataCell,
+          balance: toNano('0.2'),
         }),
       );
-    }
-    this.indexer.registerNftCollection(col);
 
-    const item: NftItemRecord = {
-      address: itemAddr.toRawString(),
-      collectionAddress: colRaw,
-      ownerAddress: owner.toRawString(),
-      index: idx,
-      name: itemName,
-      description: metadata?.description ?? col.description,
-      image: metadata?.image ?? col.image,
-    };
-    this.indexer.upsertNftItem(item);
-    return item;
+      col.nextItemIndex += 1;
+      const colSc = await this.blockchain.getContract(collectionAddress);
+      const colAcc = colSc.account.account;
+      if (colAcc && colAcc.storage.state.type === 'active' && colAcc.storage.state.state.data) {
+        const ds = colAcc.storage.state.state.data.beginParse();
+        const ownerAddress = ds.loadAddress();
+        ds.loadUint(64);
+        const content = ds.loadRef();
+        const storedItemCode = ds.loadRef();
+        await this.blockchain.setShardAccount(
+          collectionAddress,
+          createShardAccount({
+            address: collectionAddress,
+            code: colAcc.storage.state.state.code ?? nftCollectionCode(),
+            data: buildNftCollectionData({
+              ownerAddress,
+              nextItemIndex: BigInt(col.nextItemIndex),
+              content,
+              itemCode: storedItemCode,
+            }),
+            balance: colSc.balance,
+          }),
+        );
+      }
+      this.indexer.registerNftCollection(col);
+
+      const item: NftItemRecord = {
+        address: itemAddr.toRawString(),
+        collectionAddress: colRaw,
+        ownerAddress: owner.toRawString(),
+        index: idx,
+        name: itemName,
+        description: metadata?.description ?? col.description,
+        image: metadata?.image ?? col.image,
+      };
+      this.indexer.upsertNftItem(item);
+      return item;
+    });
   }
 
   getTransactions(filter?: { address?: string; limit?: number; beforeLt?: bigint }): IndexedTransaction[] {

@@ -385,6 +385,7 @@ export function handleTonApiSse(
   res: ServerResponse,
   subpath: string,
   query: URLSearchParams,
+  registerSse?: (res: ServerResponse, cleanup: () => void) => void,
 ): boolean {
   if (subpath !== 'sse/accounts/transactions' && subpath !== 'sse/accounts/traces') {
     return false;
@@ -407,10 +408,44 @@ export function handleTonApiSse(
     Connection: 'keep-alive',
     'Access-Control-Allow-Origin': '*',
   });
-  res.write('event: heartbeat\ndata: {}\n\n');
+
+  let closed = false;
+  let keepalive: ReturnType<typeof setInterval> | null = null;
+  let unsub: (() => void) | null = null;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (keepalive) {
+      clearInterval(keepalive);
+      keepalive = null;
+    }
+    if (unsub) {
+      unsub();
+      unsub = null;
+    }
+  };
+
+  const safeWrite = (chunk: string): boolean => {
+    if (closed || res.writableEnded || res.destroyed) {
+      cleanup();
+      return false;
+    }
+    try {
+      res.write(chunk);
+      return true;
+    } catch {
+      cleanup();
+      return false;
+    }
+  };
+
+  if (!safeWrite('event: heartbeat\ndata: {}\n\n')) {
+    return true;
+  }
 
   let eventId = 1;
-  const unsub = engine.subscribe((trace) => {
+  unsub = engine.subscribe((trace) => {
     if (subpath === 'sse/accounts/transactions') {
       for (const tx of trace.transactions) {
         if (filterSet && !filterSet.has(tx.account)) continue;
@@ -419,7 +454,9 @@ export function handleTonApiSse(
           lt: Number(tx.lt),
           tx_hash: tx.hash,
         });
-        res.write(`id: ${eventId++}\nevent: message\ndata: ${payload}\n\n`);
+        if (!safeWrite(`id: ${eventId++}\nevent: message\ndata: ${payload}\n\n`)) {
+          return;
+        }
       }
     } else {
       const matched =
@@ -429,24 +466,71 @@ export function handleTonApiSse(
           accounts: trace.accountsInvolved,
           hash: trace.traceId,
         });
-        res.write(`id: ${eventId++}\nevent: message\ndata: ${payload}\n\n`);
+        safeWrite(`id: ${eventId++}\nevent: message\ndata: ${payload}\n\n`);
       }
     }
   });
 
-  const keepalive = setInterval(() => {
-    if (!res.writableEnded) {
-      res.write('event: heartbeat\ndata: {}\n\n');
-    }
+  keepalive = setInterval(() => {
+    safeWrite('event: heartbeat\ndata: {}\n\n');
   }, 15_000);
   keepalive.unref();
 
-  req.on('close', () => {
-    clearInterval(keepalive);
-    unsub();
-  });
+  registerSse?.(res, cleanup);
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+  res.on('error', cleanup);
 
   return true;
+}
+
+function clampTonApiLimit(raw: string | null, defaultVal: number, maxVal = 1000): number {
+  if (raw === null || raw.trim() === '') return defaultVal;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return defaultVal;
+  return Math.min(Math.floor(n), maxVal);
+}
+
+function parseTonApiOffset(raw: string | null): number {
+  if (raw === null || raw.trim() === '') return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function parseTonApiLt(raw: string | null): bigint | undefined {
+  if (raw === null || raw.trim() === '') return undefined;
+  return BigInt(raw.trim());
+}
+
+function paginateByLt<T extends { lt: bigint }>(
+  items: T[],
+  query: URLSearchParams,
+  defaultLimit = 20,
+): { page: T[]; nextFrom: number } {
+  const beforeLt = parseTonApiLt(query.get('before_lt'));
+  const afterLt = parseTonApiLt(query.get('after_lt'));
+  const sortOrder = query.get('sort_order') === 'asc' ? 'asc' : 'desc';
+  const limit = clampTonApiLimit(query.get('limit'), defaultLimit);
+  const offset = parseTonApiOffset(query.get('offset'));
+
+  let list = items;
+  if (beforeLt !== undefined) {
+    list = list.filter((item) => item.lt < beforeLt);
+  }
+  if (afterLt !== undefined) {
+    list = list.filter((item) => item.lt > afterLt);
+  }
+  list = [...list].sort((a, b) => {
+    if (a.lt === b.lt) return 0;
+    return sortOrder === 'asc' ? (a.lt < b.lt ? -1 : 1) : (a.lt > b.lt ? -1 : 1);
+  });
+
+  const page = list.slice(offset, offset + limit);
+  const hasMore = offset + limit < list.length;
+  const last = page[page.length - 1];
+  const nextFrom = hasMore && last ? Number(last.lt) : 0;
+  return { page, nextFrom };
 }
 
 export async function handleTonApiV2Route(
@@ -527,17 +611,15 @@ export async function handleTonApiV2Route(
 
     if (method === 'GET' && sub === 'jettons') {
       if (parts[3] === 'history') {
-        const limit = Number(query.get('limit') ?? 20);
-        const traces = engine
-          .getTraces({ address: raw, limit: Math.max(limit * 3, 100) })
-          .filter((tr) => tr.actions.some((a) => a.type === 'JettonTransfer'))
-          .slice(0, limit);
-        const last = traces[traces.length - 1];
+        const allTraces = engine
+          .getTraces({ address: raw, limit: 500 })
+          .filter((tr) => tr.actions.some((a) => a.type === 'JettonTransfer'));
+        const { page, nextFrom } = paginateByLt(allTraces, query, 20);
         return {
           status: 200,
           payload: {
-            events: traces.map((tr) => formatTonApiAccountEvent(tr, raw)),
-            next_from: last ? Number(last.lt) : 0,
+            events: page.map((tr) => formatTonApiAccountEvent(tr, raw)),
+            next_from: nextFrom,
           },
         };
       }
@@ -545,19 +627,17 @@ export async function handleTonApiV2Route(
       if (parts[3]) {
         const masterRaw = Address.parse(decodeURIComponent(parts[3])).toRawString();
         if (parts[4] === 'history') {
-          const limit = Number(query.get('limit') ?? 20);
-          const traces = engine
-            .getTraces({ address: raw, limit: Math.max(limit * 3, 100) })
+          const allTraces = engine
+            .getTraces({ address: raw, limit: 500 })
             .filter((tr) =>
               tr.actions.some((a) => a.type === 'JettonTransfer' && a.jettonAddress === masterRaw),
-            )
-            .slice(0, limit);
-          const last = traces[traces.length - 1];
+            );
+          const { page, nextFrom } = paginateByLt(allTraces, query, 20);
           return {
             status: 200,
             payload: {
-              events: traces.map((tr) => formatTonApiAccountEvent(tr, raw)),
-              next_from: last ? Number(last.lt) : 0,
+              events: page.map((tr) => formatTonApiAccountEvent(tr, raw)),
+              next_from: nextFrom,
             },
           };
         }
@@ -575,6 +655,8 @@ export async function handleTonApiV2Route(
           },
         };
       }
+      const offset = parseTonApiOffset(query.get('offset'));
+      const limit = clampTonApiLimit(query.get('limit'), 1000);
       const balances = jws
         .map((w) => {
           const master = engine.getJettonMaster(w.masterAddress);
@@ -585,16 +667,20 @@ export async function handleTonApiV2Route(
             jetton: formatJettonPreview(master),
           };
         })
-        .filter(Boolean);
+        .filter(Boolean)
+        .slice(offset, offset + limit);
       return { status: 200, payload: { balances } };
     }
 
     if (method === 'GET' && sub === 'nfts') {
       const colParam = query.get('collection');
       const colRaw = colParam ? Address.parse(colParam).toRawString() : null;
+      const offset = parseTonApiOffset(query.get('offset'));
+      const limit = clampTonApiLimit(query.get('limit'), 1000);
       const items = engine
         .getAccountNfts(raw)
-        .filter((item) => !colRaw || item.collectionAddress === colRaw);
+        .filter((item) => !colRaw || item.collectionAddress === colRaw)
+        .slice(offset, offset + limit);
       return {
         status: 200,
         payload: {
@@ -618,25 +704,24 @@ export async function handleTonApiV2Route(
         if (!trace) return { status: 404, payload: { error: 'Event not found' } };
         return { status: 200, payload: formatTonApiAccountEvent(trace, raw) };
       }
-      const limit = Number(query.get('limit') ?? 20);
-      const traces = engine.getTraces({ address: raw, limit });
-      const last = traces[traces.length - 1];
+      const allTraces = engine.getTraces({ address: raw, limit: 500 });
+      const { page, nextFrom } = paginateByLt(allTraces, query, 20);
       return {
         status: 200,
         payload: {
-          events: traces.map((tr) => formatTonApiAccountEvent(tr, raw)),
-          next_from: last ? Number(last.lt) : 0,
+          events: page.map((tr) => formatTonApiAccountEvent(tr, raw)),
+          next_from: nextFrom,
         },
       };
     }
 
     if (method === 'GET' && sub === 'traces') {
-      const limit = Number(query.get('limit') ?? 20);
-      const traces = engine.getTraces({ address: raw, limit });
+      const allTraces = engine.getTraces({ address: raw, limit: 500 });
+      const { page } = paginateByLt(allTraces, query, 20);
       return {
         status: 200,
         payload: {
-          traces: traces.map((tr) => ({ id: tr.traceId, utime: tr.utime })),
+          traces: page.map((tr) => ({ id: tr.traceId, utime: tr.utime })),
         },
       };
     }
@@ -645,6 +730,14 @@ export async function handleTonApiV2Route(
   // /v2/blockchain/...
   if (parts[0] === 'blockchain') {
     if (method === 'POST' && parts[1] === 'message') {
+      if (Array.isArray(body.batch) && body.batch.length > 0) {
+        for (const item of body.batch) {
+          const rawBoc = String(item ?? '');
+          if (!rawBoc) return { status: 400, payload: { error: 'Missing boc in batch' } };
+          await engine.sendExternalMessage(decodeBocString(rawBoc));
+        }
+        return { status: 200, payload: {} };
+      }
       const boc = String(body.boc ?? '');
       if (!boc) return { status: 400, payload: { error: 'Missing boc field' } };
       await engine.sendExternalMessage(decodeBocString(boc));
@@ -721,11 +814,11 @@ export async function handleTonApiV2Route(
       }
 
       if (method === 'GET' && sub === 'transactions') {
-        const limit = Number(query.get('limit') ?? 20);
-        const txs = engine.getTransactions({ address: raw, limit });
+        const allTxs = engine.getTransactions({ address: raw, limit: 2000 });
+        const { page } = paginateByLt(allTxs, query, 20);
         return {
           status: 200,
-          payload: { transactions: txs.map(formatTonApiTransaction) },
+          payload: { transactions: page.map(formatTonApiTransaction) },
         };
       }
 
@@ -863,12 +956,15 @@ export async function handleTonApiV2Route(
       return { status: 200, payload: { jettons } };
     }
     if (method === 'GET' && !parts[1]) {
+      const offset = parseTonApiOffset(query.get('offset'));
+      const limit = clampTonApiLimit(query.get('limit'), 100);
+      const masters = engine.getJettonMasters().slice(offset, offset + limit);
       return {
         status: 200,
         payload: {
-          jettons: engine
-            .getJettonMasters()
-            .map((m) => formatJettonInfo(m, engine.getJettonHolders(m.address).length)),
+          jettons: masters.map((m) =>
+            formatJettonInfo(m, engine.getJettonHolders(m.address).length),
+          ),
         },
       };
     }
@@ -877,8 +973,8 @@ export async function handleTonApiV2Route(
       const master = engine.getJettonMaster(addr);
       if (!master) return { status: 404, payload: { error: 'Jetton not found' } };
       const holders = engine.getJettonHolders(addr);
-      const offset = Math.max(0, Number(query.get('offset') ?? 0) || 0);
-      const limit = Math.max(1, Number(query.get('limit') ?? 1000) || 1000);
+      const offset = parseTonApiOffset(query.get('offset'));
+      const limit = clampTonApiLimit(query.get('limit'), 1000);
       const page = holders.slice(offset, offset + limit);
       return {
         status: 200,
@@ -914,8 +1010,8 @@ export async function handleTonApiV2Route(
       return { status: 200, payload: { nft_items } };
     }
     if (method === 'GET' && parts[1] === 'collections' && !parts[2]) {
-      const offset = Math.max(0, Number(query.get('offset') ?? 0) || 0);
-      const limit = Math.max(1, Number(query.get('limit') ?? 100) || 100);
+      const offset = parseTonApiOffset(query.get('offset'));
+      const limit = clampTonApiLimit(query.get('limit'), 100);
       const cols = engine.getNftCollections().slice(offset, offset + limit);
       return {
         status: 200,
@@ -927,7 +1023,9 @@ export async function handleTonApiV2Route(
       const col = engine.getNftCollection(colAddr);
       if (!col) return { status: 404, payload: { error: 'NFT collection not found' } };
       if (parts[3] === 'items') {
-        const items = engine.getCollectionNfts(colAddr);
+        const offset = parseTonApiOffset(query.get('offset'));
+        const limit = clampTonApiLimit(query.get('limit'), 1000);
+        const items = engine.getCollectionNfts(colAddr).slice(offset, offset + limit);
         return {
           status: 200,
           payload: { nft_items: items.map((i) => formatNftItem(i, col)) },

@@ -3,23 +3,51 @@ import type { AddressInfo } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { handleDevMethod } from './api/dev-rpc.js';
 import {
-  IPFS_MAX_FILE_BYTES,
   IpfsPayloadTooLargeError,
+  isActiveDocumentMimeType,
   LocalIpfsStore,
   parseMultipartFile,
 } from './api/ipfs.js';
 import { handleTonApiSse, handleTonApiV2Route } from './api/tonapi.js';
 import { handleToncenterV2Method, handleToncenterV3Route } from './api/toncenter.js';
 import { SandboxEngine } from './engine/sandbox-engine.js';
-import { UpstreamAdapter } from './engine/upstream-adapter.js';
+import { UpstreamAdapter, UpstreamError } from './engine/upstream-adapter.js';
 import { LocalTonConnectBridge } from './tonconnect/bridge.js';
 import { ANVIL_ICON_SVG, renderWorkbenchHtml } from './ui/workbench.js';
 import type { ChainEngine, TonAnvilOptions } from './types.js';
 
+const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
+const IPFS_ROUTE_MAX_BODY_BYTES = 12 * 1024 * 1024;
+const SNAPSHOT_MAX_BODY_BYTES = 64 * 1024 * 1024;
+
+const READ_ONLY_DEV_METHODS = new Set([
+  'anvil_stateSummary',
+  'anvil_accounts',
+  'ton_accounts',
+  'anvil_pendingRequests',
+  'anvil_signedTonProofs',
+  'anvil_listContracts',
+  'anvil_runGetMethod',
+  'anvil_getBlockTime',
+  'anvil_getNextFault',
+  'anvil_exportSnapshot',
+  'anvil_generateTmaInitData',
+]);
+
+export class PayloadTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
 function setCors(res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key, X-Ton-Client-Version');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-API-Key, X-Ton-Client-Version, Accept, Cache-Control, Last-Event-ID',
+  );
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -30,34 +58,52 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   );
 }
 
-async function readBodyBuffer(req: IncomingMessage, maxBytes?: number): Promise<Buffer> {
+async function readBodyBuffer(
+  req: IncomingMessage,
+  maxBytes = DEFAULT_MAX_BODY_BYTES,
+): Promise<Buffer> {
+  const contentLengthHeader = req.headers['content-length'];
+  if (contentLengthHeader !== undefined) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.resume();
+      throw new PayloadTooLargeError(`Payload exceeds max size of ${maxBytes} bytes`);
+    }
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (maxBytes !== undefined && total > maxBytes) {
-      throw new IpfsPayloadTooLargeError(`Payload exceeds max size of ${maxBytes} bytes`);
+    if (total > maxBytes) {
+      req.resume();
+      throw new PayloadTooLargeError(`Payload exceeds max size of ${maxBytes} bytes`);
     }
     chunks.push(buf);
   }
   return Buffer.concat(chunks);
 }
 
-async function readBodyText(req: IncomingMessage): Promise<string> {
-  return (await readBodyBuffer(req)).toString('utf8');
+async function readBodyText(
+  req: IncomingMessage,
+  maxBytes = DEFAULT_MAX_BODY_BYTES,
+): Promise<string> {
+  return (await readBodyBuffer(req, maxBytes)).toString('utf8');
 }
 
 function isClientError(err: unknown): boolean {
-  if (err instanceof SyntaxError) return true;
+  if (err instanceof SyntaxError || err instanceof URIError) return true;
   if (!(err instanceof Error)) return false;
-  return /unknown address|invalid address|invalid checksum|invalid friendly|invalid length|invalid boc|cannot convert|missing |unsupported |out of range|not a valid|expired/i.test(
+  return /unknown address|invalid address|invalid checksum|invalid friendly|invalid length|invalid boc|invalid magic|not enough bytes|unexpected end|cannot parse|invalid header|bitstring|boc|cannot convert|missing |unsupported |out of range|not a valid|expired|invalid seconds|invalid timestamp/i.test(
     err.message,
   );
 }
 
-async function readBodyJson(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const raw = (await readBodyText(req)).trim();
+async function readBodyJson(
+  req: IncomingMessage,
+  maxBytes = DEFAULT_MAX_BODY_BYTES,
+): Promise<Record<string, unknown>> {
+  const raw = (await readBodyText(req, maxBytes)).trim();
   if (!raw) return {};
   return JSON.parse(raw) as Record<string, unknown>;
 }
@@ -69,7 +115,8 @@ export class TonAnvilServer {
   readonly host: string;
   private server: Server;
   private boundPort: number;
-  private devSseClients = new Set<ServerResponse>();
+  private devSseClients = new Map<ServerResponse, () => void>();
+  private tonApiSseClients = new Map<ServerResponse, () => void>();
   private unsubEngine: () => void;
   private unsubBridge: () => void;
 
@@ -97,9 +144,15 @@ export class TonAnvilServer {
   private broadcastDevEvent(payload: Record<string, unknown>): void {
     if (this.devSseClients.size === 0) return;
     const msg = `event: state\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const res of this.devSseClients) {
-      if (!res.writableEnded) {
+    for (const [res, cleanup] of Array.from(this.devSseClients.entries())) {
+      if (res.writableEnded || res.destroyed) {
+        cleanup();
+        continue;
+      }
+      try {
         res.write(msg);
+      } catch {
+        cleanup();
       }
     }
   }
@@ -165,12 +218,32 @@ export class TonAnvilServer {
   async stop(): Promise<void> {
     this.unsubEngine();
     this.unsubBridge();
-    for (const res of this.devSseClients) {
-      if (!res.writableEnded) res.end();
+    for (const [res, cleanup] of Array.from(this.devSseClients.entries())) {
+      cleanup();
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end();
+        } catch {
+          // Ignore close errors.
+        }
+      }
     }
     this.devSseClients.clear();
+    for (const [res, cleanup] of Array.from(this.tonApiSseClients.entries())) {
+      cleanup();
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.end();
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
+    this.tonApiSseClients.clear();
+    (this.bridge as { close?: () => void }).close?.();
     await new Promise<void>((resolve) => {
       this.server.close(() => resolve());
+      this.server?.closeAllConnections?.();
     });
     await this.engine.close();
   }
@@ -312,10 +385,7 @@ export class TonAnvilServer {
       if (method === 'POST' && pathname === '/ipfs/add') {
         const contentTypeHeader = String(req.headers['content-type'] ?? 'application/octet-stream');
         const isMultipart = /^multipart\/form-data\b/i.test(contentTypeHeader);
-        const rawBody = await readBodyBuffer(
-          req,
-          isMultipart ? IPFS_MAX_FILE_BYTES + 64 * 1024 : IPFS_MAX_FILE_BYTES,
-        );
+        const rawBody = await readBodyBuffer(req, IPFS_ROUTE_MAX_BODY_BYTES);
         let data: Buffer;
         let contentType: string;
         if (isMultipart) {
@@ -357,11 +427,18 @@ export class TonAnvilServer {
           return;
         }
         setCors(res);
-        res.writeHead(200, {
-          'Content-Type': entry.contentType,
+        const isActiveDoc = isActiveDocumentMimeType(entry.contentType);
+        const headers: Record<string, string> = {
+          'Content-Type': isActiveDoc ? 'application/octet-stream' : entry.contentType,
           'Content-Length': String(entry.size),
           'Cache-Control': 'public, max-age=31536000, immutable',
-        });
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+        };
+        if (isActiveDoc) {
+          headers['Content-Disposition'] = 'attachment';
+        }
+        res.writeHead(200, headers);
         res.end(entry.data);
         return;
       }
@@ -373,16 +450,41 @@ export class TonAnvilServer {
           Connection: 'keep-alive',
           'Access-Control-Allow-Origin': '*',
         });
-        res.write('event: connected\ndata: {"ok":true}\n\n');
-        this.devSseClients.add(res);
-        const hb = setInterval(() => {
-          if (!res.writableEnded) res.write('event: heartbeat\ndata: {}\n\n');
+        let closed = false;
+        let hb: ReturnType<typeof setInterval> | null = null;
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          if (hb) {
+            clearInterval(hb);
+            hb = null;
+          }
+          this.devSseClients.delete(res);
+        };
+        const safeWrite = (chunk: string): boolean => {
+          if (closed || res.writableEnded || res.destroyed) {
+            cleanup();
+            return false;
+          }
+          try {
+            res.write(chunk);
+            return true;
+          } catch {
+            cleanup();
+            return false;
+          }
+        };
+        this.devSseClients.set(res, cleanup);
+        if (!safeWrite('event: connected\ndata: {"ok":true}\n\n')) {
+          return;
+        }
+        hb = setInterval(() => {
+          safeWrite('event: heartbeat\ndata: {}\n\n');
         }, 15_000);
         hb.unref();
-        req.on('close', () => {
-          clearInterval(hb);
-          this.devSseClients.delete(res);
-        });
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+        res.on('error', cleanup);
         return;
       }
 
@@ -392,7 +494,7 @@ export class TonAnvilServer {
         const rpcMethod = String(body.method ?? '');
         const rpcParams = (body.params as Record<string, unknown> | undefined) ?? {};
         const result = await handleDevMethod(this.engine, this.bridge, rpcMethod, rpcParams);
-        if (rpcMethod !== 'anvil_stateSummary' && rpcMethod !== 'anvil_accounts' && rpcMethod !== 'anvil_pendingRequests' && rpcMethod !== 'anvil_signedTonProofs' && rpcMethod !== 'anvil_listContracts' && rpcMethod !== 'anvil_runGetMethod' && rpcMethod !== 'anvil_getBlockTime' && rpcMethod !== 'anvil_getNextFault') {
+        if (!READ_ONLY_DEV_METHODS.has(rpcMethod)) {
           this.broadcastDevEvent({ kind: 'rpc', method: rpcMethod });
         }
         sendJson(res, 200, {
@@ -406,9 +508,14 @@ export class TonAnvilServer {
 
       if (pathname.startsWith('/_dev/')) {
         const devMethod = pathname.slice('/_dev/'.length);
+        const maxBody =
+          devMethod === 'anvil_importSnapshot' ? SNAPSHOT_MAX_BODY_BYTES : DEFAULT_MAX_BODY_BYTES;
         const params: Record<string, unknown> =
-          method === 'POST' ? await readBodyJson(req) : Object.fromEntries(query.entries());
+          method === 'POST' ? await readBodyJson(req, maxBody) : Object.fromEntries(query.entries());
         const result = await handleDevMethod(this.engine, this.bridge, devMethod, params);
+        if (!READ_ONLY_DEV_METHODS.has(devMethod)) {
+          this.broadcastDevEvent({ kind: 'rpc', method: devMethod });
+        }
         sendJson(res, 200, { ok: true, result });
         return;
       }
@@ -449,7 +556,18 @@ export class TonAnvilServer {
       // TonAPI v2 SSE & REST
       if (pathname.startsWith('/v2/')) {
         const subpath = pathname.slice('/v2/'.length);
-        if (method === 'GET' && handleTonApiSse(this.engine, req, res, subpath, query)) {
+        if (
+          method === 'GET' &&
+          handleTonApiSse(this.engine, req, res, subpath, query, (sseRes, cleanup) => {
+            const wrapped = () => {
+              this.tonApiSseClients.delete(sseRes);
+              cleanup();
+            };
+            this.tonApiSseClients.set(sseRes, wrapped);
+            sseRes.on('close', () => this.tonApiSseClients.delete(sseRes));
+            sseRes.on('error', () => this.tonApiSseClients.delete(sseRes));
+          })
+        ) {
           return;
         }
         const body = method === 'POST' ? await readBodyJson(req) : {};
@@ -461,7 +579,14 @@ export class TonAnvilServer {
       sendJson(res, 404, { ok: false, error: `Not found: ${method} ${pathname}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const status = err instanceof IpfsPayloadTooLargeError ? 413 : isClientError(err) ? 400 : 500;
+      const status =
+        err instanceof PayloadTooLargeError || err instanceof IpfsPayloadTooLargeError
+          ? 413
+          : err instanceof UpstreamError
+            ? 502
+            : isClientError(err)
+              ? 400
+              : 500;
       sendJson(res, status, { ok: false, error: msg });
     }
   }

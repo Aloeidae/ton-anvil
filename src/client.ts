@@ -54,8 +54,11 @@ export function loadAnvilWalletScript(baseUrl = DEFAULT_BASE_URL): Promise<void>
 
   const scriptUrl = `${base}/tonconnect-inject.js`;
   const promise = new Promise<void>((resolve, reject) => {
-    const existingTag = document.querySelector<HTMLScriptElement>(
-      `script[data-ton-anvil-bridge="${base}"], script[src="${scriptUrl}"]`,
+    const existingTag = Array.from(document.scripts).find(
+      (el) =>
+        el.dataset.tonAnvilBridge === base ||
+        el.getAttribute('src') === scriptUrl ||
+        el.src === scriptUrl,
     );
     if (existingTag) {
       if (win.tonAnvilWallet?.tonconnect || existingTag.dataset.tonAnvilLoaded === '1') {
@@ -66,6 +69,7 @@ export function loadAnvilWalletScript(baseUrl = DEFAULT_BASE_URL): Promise<void>
       existingTag.addEventListener(
         'error',
         () => {
+          existingTag.remove();
           scriptLoads.delete(base);
           reject(new Error(`Failed to load ${scriptUrl}`));
         },
@@ -83,6 +87,7 @@ export function loadAnvilWalletScript(baseUrl = DEFAULT_BASE_URL): Promise<void>
       resolve();
     };
     script.onerror = () => {
+      script.remove();
       scriptLoads.delete(base);
       reject(new Error(`Failed to load ${scriptUrl}`));
     };

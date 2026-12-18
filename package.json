@@ -1,6 +1,6 @@
 {
   "name": "ton-anvil",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Local TON dApp and Telegram Mini App harness with TonAPI v2, Toncenter v2/v3, Local TonConnect v2 bridge, and Playwright E2E fixtures",
   "type": "module",
   "main": "./dist/index.js",

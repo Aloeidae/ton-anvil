@@ -122,6 +122,34 @@ function mapUpstreamMsg(
   };
 }
 
+export class UpstreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UpstreamError';
+  }
+}
+
+const MAX_UPSTREAM_TRANSACTIONS = 2000;
+
+function resolveUpstreamRpcEndpoint(upstreamUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(upstreamUrl);
+  } catch {
+    throw new Error(`Invalid upstream URL: ${upstreamUrl}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported upstream URL protocol: ${parsed.protocol} (expected http: or https:)`);
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  if (!cleanPath.endsWith('/jsonRPC')) {
+    parsed.pathname = `${cleanPath}/api/v2/jsonRPC`;
+  } else {
+    parsed.pathname = cleanPath;
+  }
+  return parsed.toString();
+}
+
 // Companion adapter layering TonAPI v2, Local TonConnect, and Playwright E2E fixtures
 // on top of an external Toncenter-compatible node such as acton simulator.
 export class UpstreamAdapter implements ChainEngine {
@@ -129,7 +157,7 @@ export class UpstreamAdapter implements ChainEngine {
   readonly globalId: number;
   readonly network = 'local' as const;
 
-  private readonly upstreamBase: string;
+  private readonly rpcEndpoint: string;
   private wallets: SeededWallet[] = [];
   private listeners = new Set<(trace: IndexedTrace) => void>();
   private transactions: IndexedTransaction[] = [];
@@ -151,7 +179,7 @@ export class UpstreamAdapter implements ChainEngine {
   ]);
 
   private constructor(upstreamUrl: string, globalId: number) {
-    this.upstreamBase = upstreamUrl.replace(/\/+$/, '');
+    this.rpcEndpoint = resolveUpstreamRpcEndpoint(upstreamUrl);
     this.globalId = globalId;
   }
 
@@ -168,20 +196,31 @@ export class UpstreamAdapter implements ChainEngine {
   }
 
   private async rpcCall<T>(method: string, params: Record<string, unknown>): Promise<T> {
-    const endpoint = this.upstreamBase.endsWith('/jsonRPC')
-      ? this.upstreamBase
-      : `${this.upstreamBase}/api/v2/jsonRPC`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: '1', jsonrpc: '2.0', method, params }),
-    });
-    if (!res.ok) {
-      throw new Error(`Upstream RPC ${method} HTTP ${res.status}`);
+    let res: Response;
+    try {
+      res = await fetch(this.rpcEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: '1', jsonrpc: '2.0', method, params }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new UpstreamError(`Upstream RPC ${method} request failed: ${msg}`);
     }
-    const json = (await res.json()) as { ok: boolean; result?: T; error?: string };
+    if (!res.ok) {
+      await res.text().catch(() => '');
+      throw new UpstreamError(`Upstream RPC ${method} HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as { ok: boolean; result?: T; error?: unknown };
     if (!json.ok || json.result === undefined) {
-      throw new Error(`Upstream RPC ${method} failed: ${json.error ?? 'unknown error'}`);
+      const errMsg =
+        typeof json.error === 'string'
+          ? json.error
+          : json.error !== undefined
+            ? JSON.stringify(json.error)
+            : 'unknown error';
+      throw new UpstreamError(`Upstream RPC ${method} failed: ${errMsg}`);
     }
     return json.result;
   }
@@ -290,6 +329,23 @@ export class UpstreamAdapter implements ChainEngine {
           if (outMsg.hash && !this.txByMsgHash.has(outMsg.hash)) {
             this.txByMsgHash.set(outMsg.hash, tx);
             this.txByMsgHash.set(Buffer.from(outMsg.hash, 'hex').toString('base64'), tx);
+          }
+        }
+      }
+    }
+    while (this.transactions.length > MAX_UPSTREAM_TRANSACTIONS) {
+      const removedTx = this.transactions.pop();
+      if (removedTx) {
+        this.txByHash.delete(removedTx.hash);
+        this.txByHash.delete(removedTx.hashBase64);
+        if (removedTx.inMsg?.hash) {
+          this.txByMsgHash.delete(removedTx.inMsg.hash);
+          this.txByMsgHash.delete(Buffer.from(removedTx.inMsg.hash, 'hex').toString('base64'));
+        }
+        for (const outMsg of removedTx.outMsgs) {
+          if (outMsg.hash) {
+            this.txByMsgHash.delete(outMsg.hash);
+            this.txByMsgHash.delete(Buffer.from(outMsg.hash, 'hex').toString('base64'));
           }
         }
       }

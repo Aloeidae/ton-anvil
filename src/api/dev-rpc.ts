@@ -150,6 +150,10 @@ function formatTupleItem(item: TupleItem, testOnly: boolean): unknown {
   }
 }
 
+function parseBool(val: unknown): boolean {
+  return val === true || val === 'true' || val === '1';
+}
+
 function jsonSafe(val: unknown): unknown {
   return JSON.parse(
     JSON.stringify(val, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)),
@@ -217,11 +221,17 @@ export async function handleDevMethod(
     case 'anvil_increaseTime':
     case 'evm_increaseTime': {
       const seconds = Number(params.seconds ?? 0);
+      if (!Number.isFinite(seconds)) {
+        throw new Error('Invalid seconds value');
+      }
       return { now: engine.increaseTime(seconds) };
     }
 
     case 'anvil_setTime': {
       const timestamp = Number(params.timestamp ?? Math.floor(Date.now() / 1000));
+      if (!Number.isFinite(timestamp)) {
+        throw new Error('Invalid timestamp value');
+      }
       return { now: engine.setTime(timestamp) };
     }
 
@@ -394,7 +404,7 @@ export async function handleDevMethod(
     }
 
     case 'anvil_setAutoApprove': {
-      bridge.setAutoApprove(Boolean(params.enabled));
+      bridge.setAutoApprove(parseBool(params.enabled));
       return { autoApprove: bridge.isAutoApprove() };
     }
 
@@ -438,8 +448,10 @@ export async function handleDevMethod(
           last_name: user.last_name ? String(user.last_name) : 'Builder',
           username: user.username ? String(user.username) : 'anvil_dev',
           language_code: user.language_code ? String(user.language_code) : 'en',
+          ...(user.is_premium !== undefined ? { is_premium: parseBool(user.is_premium) } : {}),
         },
         authDate: engine.getNow(),
+        ...(params.queryId !== undefined ? { queryId: String(params.queryId) } : {}),
       });
       return { initData, authDate: engine.getNow() };
     }
@@ -479,10 +491,38 @@ export async function handleDevMethod(
       );
       const traces = engine.getTraces({ limit: 30 }).map((tr) => ({
         ...tr,
-        transactions: tr.transactions.map((tx) => ({
-          ...tx,
-          exitCodeLabel: decodeExitCode(tx.computeExitCode),
-        })),
+        transactions: tr.transactions.map((tx) => {
+          const extTx = tx as typeof tx & {
+            inMsgOpcode?: string;
+            opcodeLabel?: string;
+            gasUsed?: bigint;
+            gasFees?: bigint;
+            totalFwdFees?: bigint;
+          };
+          const inMsgOpcode =
+            extTx.inMsgOpcode ??
+            (tx.inMsg?.opcode !== null && tx.inMsg?.opcode !== undefined
+              ? `0x${tx.inMsg.opcode.toString(16).padStart(8, '0')}`
+              : undefined);
+          const totalFwdFees =
+            extTx.totalFwdFees ?? tx.outMsgs.reduce((acc, m) => acc + m.fwdFee, 0n);
+          const computeExitCodeLabel = decodeExitCode(tx.computeExitCode);
+          const actionResultCodeLabel = decodeExitCode(tx.actionResultCode);
+          return {
+            ...tx,
+            exitCodeLabel: computeExitCodeLabel,
+            inMsgOpcode: inMsgOpcode ?? null,
+            opcodeLabel: extTx.opcodeLabel ?? null,
+            gasUsed: extTx.gasUsed ?? 0n,
+            gasFees: extTx.gasFees ?? tx.computeFee,
+            storageFee: tx.storageFee,
+            totalFwdFees,
+            computeExitCode: tx.computeExitCode,
+            computeExitCodeLabel,
+            actionResultCode: tx.actionResultCode,
+            actionResultCodeLabel,
+          };
+        }),
       }));
       return jsonSafe({
         mode: engine.mode,

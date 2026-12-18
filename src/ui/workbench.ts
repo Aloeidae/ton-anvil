@@ -6,7 +6,7 @@ export const ANVIL_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 </svg>`;
 
 export function renderWorkbenchHtml(baseUrl: string): string {
-  const safeBase = JSON.stringify(baseUrl);
+  const safeBase = JSON.stringify(baseUrl).replace(/</g, '\\u003c');
   return `<!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
@@ -183,6 +183,9 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     .tabs {
       display: flex;
       gap: 4px;
+      overflow-x: auto;
+      max-width: 100%;
+      -webkit-overflow-scrolling: touch;
     }
 
     .tab-btn {
@@ -489,7 +492,8 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     }
 
     /* Tables */
-    .table-wrap { overflow-x: auto; }
+    .table-wrap { overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
+    .card { min-width: 0; }
 
     table {
       width: 100%;
@@ -1008,7 +1012,28 @@ export function renderWorkbenchHtml(baseUrl: string): string {
             <div class="row">
               <button class="primary" onclick="deployAndMintUsdt()">Deploy &amp; Mint 1000 mUSDT</button>
               <button onclick="deployAndMintNft()">Deploy &amp; Mint Test NFT</button>
-              <button onclick="genTmaInit()">Generate TMA initData</button>
+            </div>
+
+            <div style="border-top: 1px solid var(--border); padding-top: 14px;">
+              <div class="panel-title" style="margin-bottom: 6px;">Telegram Mini App initData</div>
+              <div class="muted" style="margin-bottom: 10px;">Generate HMAC-SHA256 signed WebApp initData with custom bot token and user fields.</div>
+              <div class="stack" style="gap: 8px;">
+                <div class="row">
+                  <input id="tma-bot-token" style="flex: 1; min-width: 190px;" value="123456:TEST_BOT_TOKEN" placeholder="Bot token" aria-label="Bot token" />
+                  <input id="tma-user-id" type="number" style="width: 120px;" value="99281932" placeholder="User ID" aria-label="User ID" />
+                </div>
+                <div class="row">
+                  <input id="tma-first-name" style="flex: 1; min-width: 120px;" value="Anvil" placeholder="First name" aria-label="First name" />
+                  <input id="tma-username" style="flex: 1; min-width: 120px;" value="anvil_dev" placeholder="Username" aria-label="Username" />
+                  <label class="row muted" style="gap: 5px; font-size: 12px; cursor: pointer;">
+                    <input id="tma-is-premium" type="checkbox" style="width: auto; margin: 0;" />
+                    is_premium
+                  </label>
+                </div>
+                <div class="row">
+                  <button class="primary" type="button" onclick="genTmaInit()">Generate TMA initData</button>
+                </div>
+              </div>
             </div>
 
             <div style="border-top: 1px solid var(--border); padding-top: 14px;">
@@ -1026,7 +1051,10 @@ export function renderWorkbenchHtml(baseUrl: string): string {
         <section class="panel">
           <div class="panel-head">
             <h2 class="panel-title">Tool Output</h2>
-            <button class="ghost sm" id="copy-output-btn" style="display:none;" onclick="copyById('tool-output', 'Copied JSON output')">Copy JSON</button>
+            <div class="row" style="gap: 6px;">
+              <button class="sm" id="copy-initdata-btn" type="button" style="display:none;" onclick="copyLastInitData()">Copy initData</button>
+              <button class="ghost sm" id="copy-output-btn" style="display:none;" onclick="copyById('tool-output', 'Copied JSON output')">Copy JSON</button>
+            </div>
           </div>
           <div class="panel-body">
             <div id="tool-empty" class="muted">Run a mock token deployment, Telegram initData generator, or fault rule to inspect the returned payload here.</div>
@@ -1049,6 +1077,9 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     let latestAccounts = [];
     let latestContracts = [];
     let toastTimer = null;
+    let lastTmaInitData = null;
+    let refreshInFlight = null;
+    let refreshDirty = false;
     const DEFAULT_QUICK_GETTERS = ['get_jetton_data', 'get_wallet_data', 'get_collection_data', 'get_nft_data', 'seqno'];
 
     function showToast(msg) {
@@ -1105,10 +1136,30 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       return a.length > 22 ? a.slice(0, 10) + '...' + a.slice(-8) : a;
     }
 
+    function formatTon(nanoVal, decimals) {
+      const d = decimals === undefined ? 4 : decimals;
+      let n;
+      try {
+        n = BigInt(nanoVal == null ? 0 : String(nanoVal));
+      } catch (_) {
+        return (0).toFixed(d);
+      }
+      const neg = n < 0n;
+      const abs = neg ? -n : n;
+      const whole = abs / 1000000000n;
+      const rem = abs % 1000000000n;
+      const fracFull = rem.toString().padStart(9, '0');
+      const frac = d > 0 ? '.' + fracFull.slice(0, d) : '';
+      return (neg ? '-' : '') + whole.toString() + frac;
+    }
+
     function formatDeltaTon(nanoStr) {
-      const n = Number(nanoStr || 0) / 1e9;
-      const sign = n > 0 ? '+' : '';
-      return sign + n.toFixed(4) + ' TON';
+      let n = 0n;
+      try {
+        n = BigInt(nanoStr == null ? 0 : String(nanoStr));
+      } catch (_) {}
+      const sign = n > 0n ? '+' : '';
+      return sign + formatTon(n, 4) + ' TON';
     }
 
     function initStaticContent() {
@@ -1208,17 +1259,32 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       } catch (_) {}
     }
 
+    function clearRevertButton() {
+      lastSnapshotId = null;
+      const btn = document.getElementById('revert-btn');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Revert';
+      }
+    }
+
     async function revertSnapshot() {
       if (!lastSnapshotId) return;
       try {
-        await devCall('anvil_revert', { snapshotId: lastSnapshotId });
-        showToast('Reverted to ' + lastSnapshotId);
+        const out = await devCall('anvil_revert', { snapshotId: lastSnapshotId });
+        if (out && out.reverted) {
+          showToast('Reverted to ' + lastSnapshotId);
+        } else {
+          showToast('Snapshot not found: ' + lastSnapshotId);
+          clearRevertButton();
+        }
       } catch (_) {}
     }
 
     async function resetChain() {
       try {
         await devCall('anvil_reset', {});
+        clearRevertButton();
         showToast('Chain reset');
       } catch (_) {}
     }
@@ -1246,6 +1312,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
       try {
         const text = await file.text();
         await devCall('anvil_importSnapshot', { snapshot: text });
+        clearRevertButton();
         showToast('Imported snapshot');
       } catch (_) {
       } finally {
@@ -1306,20 +1373,24 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     async function connectTcLink() {
       const universalLink = document.getElementById('tc-link').value.trim();
       if (!universalLink) return;
-      const res = await fetch('/tonconnect/connect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ universalLink })
-      });
-      const out = await res.json();
-      if (!res.ok || out.ok === false) {
-        showToast('Error: ' + (out.error || ('HTTP ' + res.status)));
-        return;
+      try {
+        const res = await fetch('/tonconnect/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ universalLink })
+        });
+        const out = await res.json();
+        if (!res.ok || out.ok === false) {
+          showToast('Error: ' + (out.error || ('HTTP ' + res.status)));
+          return;
+        }
+        showToolOutput(out);
+        document.getElementById('tc-link').value = '';
+        showToast('Paired external app');
+        await refresh();
+      } catch (err) {
+        showToast('Error: ' + (err && err.message ? err.message : String(err)));
       }
-      showToolOutput(out);
-      document.getElementById('tc-link').value = '';
-      showToast('Paired external app');
-      await refresh();
     }
 
     function selectContractForInspect(addr) {
@@ -1331,7 +1402,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
         metaEl.innerHTML =
           '<span class="muted">Label</span><span>' + escapeHtml(rec.label || 'Contract') + '</span>' +
           '<span class="muted">Status</span><span class="mono">' + escapeHtml(rec.status) + '</span>' +
-          '<span class="muted">Balance</span><span class="num">' + (Number(rec.balance) / 1e9).toFixed(4) + ' TON</span>' +
+          '<span class="muted">Balance</span><span class="num">' + escapeHtml(formatTon(rec.balance, 4)) + ' TON</span>' +
           '<span class="muted">Code Hash</span><span class="mono">' + escapeHtml(shortAddr(rec.codeHash || 'none')) + '</span>';
         renderQuickGetters(rec.getMethods || []);
         if (rec.getMethods && rec.getMethods.length > 0) {
@@ -1416,16 +1487,37 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     }
 
     async function genTmaInit() {
+      const botToken = document.getElementById('tma-bot-token').value.trim();
+      const rawId = document.getElementById('tma-user-id').value.trim();
+      const firstName = document.getElementById('tma-first-name').value.trim();
+      const username = document.getElementById('tma-username').value.trim();
+      const isPremium = document.getElementById('tma-is-premium').checked;
+      const userId = Number(rawId);
+      const user = {
+        id: Number.isFinite(userId) && rawId !== '' ? userId : 99281932,
+        first_name: firstName || 'Anvil',
+        is_premium: isPremium
+      };
+      if (username) user.username = username;
+      const params = { user };
+      if (botToken) params.botToken = botToken;
       try {
-        const out = await devCall('anvil_generateTmaInitData', {});
+        const out = await devCall('anvil_generateTmaInitData', params);
         showToolOutput(out);
         showToast('Generated signed TMA initData');
       } catch (_) {}
     }
 
+    function copyLastInitData() {
+      if (!lastTmaInitData) return;
+      copyText(lastTmaInitData, 'Copied initData');
+    }
+
     function showToolOutput(obj) {
       document.getElementById('tool-empty').style.display = 'none';
       document.getElementById('copy-output-btn').style.display = 'inline-flex';
+      lastTmaInitData = obj && typeof obj.initData === 'string' ? obj.initData : null;
+      document.getElementById('copy-initdata-btn').style.display = lastTmaInitData ? 'inline-flex' : 'none';
       const el = document.getElementById('tool-output');
       el.style.display = 'block';
       el.textContent = JSON.stringify(obj, null, 2);
@@ -1441,11 +1533,32 @@ export function renderWorkbenchHtml(baseUrl: string): string {
     }
 
     async function refresh() {
+      if (refreshInFlight) {
+        refreshDirty = true;
+        return refreshInFlight;
+      }
+      refreshInFlight = (async () => {
+        try {
+          await doRefresh();
+        } catch (_) {
+        } finally {
+          refreshInFlight = null;
+          if (refreshDirty) {
+            refreshDirty = false;
+            void refresh();
+          }
+        }
+      })();
+      return refreshInFlight;
+    }
+
+    async function doRefresh() {
       const res = await fetch('/rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: 'ui', jsonrpc: '2.0', method: 'anvil_stateSummary', params: {} })
       });
+      if (!res.ok) return;
       const payload = await res.json();
       const s = payload.result;
       if (!s) return;
@@ -1470,7 +1583,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
 
       // KPI Strip
       if (activeAcc) {
-        document.getElementById('kpi-wallet-bal').textContent = (Number(activeAcc.balance) / 1e9).toFixed(2) + ' TON';
+        document.getElementById('kpi-wallet-bal').textContent = formatTon(activeAcc.balance, 2) + ' TON';
         document.getElementById('kpi-wallet-addr').textContent = 'Wallet #' + activeAcc.index + ' / ' + shortAddr(activeAcc.friendlyAddress);
       }
       document.getElementById('kpi-contracts').textContent = String(latestContracts.length);
@@ -1492,7 +1605,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
 
       const tbody = document.getElementById('accounts-body');
       tbody.innerHTML = s.accounts.map((a) => {
-        const ton = (Number(a.balance) / 1e9).toFixed(2);
+        const ton = formatTon(a.balance, 2);
         const activeControl = a.active
           ? '<span class="active-label">Active</span>'
           : '<button class="sm" data-select-wallet="' + a.index + '">Use</button>';
@@ -1517,7 +1630,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
         cBody.innerHTML = '<tr><td colspan="4" class="muted">No contracts deployed yet. Deploy a contract via your app or the Tools tab.</td></tr>';
       } else {
         cBody.innerHTML = latestContracts.map((c) => {
-          const ton = (Number(c.balance) / 1e9).toFixed(3);
+          const ton = formatTon(c.balance, 3);
           return '<tr>' +
             '<td><strong>' + escapeHtml(c.label || 'Contract') + '</strong></td>' +
             '<td class="mono" title="' + escapeHtml(c.friendlyAddress) + '">' +
@@ -1550,7 +1663,20 @@ export function renderWorkbenchHtml(baseUrl: string): string {
           const preview = r.emulationPreview
             ? '<div class="muted" style="margin-top:4px;">Emulation: ' +
                 (r.emulationPreview.success ? 'OK' : 'FAILED') +
-                ' | est. fee ' + (Number(r.emulationPreview.totalFeesNanoton) / 1e9).toFixed(4) + ' TON' +
+                ' | est. fee ' + escapeHtml(formatTon(r.emulationPreview.totalFeesNanoton, 4)) + ' TON' +
+              '</div>' +
+              (r.emulationPreview.error
+                ? '<div class="status-err mono" style="margin-top:3px; font-size:11.5px; word-break:break-word;">' + escapeHtml(r.emulationPreview.error) + '</div>'
+                : '')
+            : '';
+          const msgsHtml = (Array.isArray(r.messages) && r.messages.length > 0)
+            ? '<div class="stack" style="gap:3px; margin-top:6px;">' +
+                r.messages.map((m, idx) =>
+                  '<div class="row-between mono" style="font-size:11.5px;">' +
+                    '<span class="muted">#' + idx + ' ' + escapeHtml(shortAddr(m.address || '')) + '</span>' +
+                    '<span class="num">' + escapeHtml(formatTon(m.amount || '0', 4)) + ' TON</span>' +
+                  '</div>'
+                ).join('') +
               '</div>'
             : '';
           const msgCount = (r.messages && r.messages.length) ? (' (' + r.messages.length + ' msg)') : '';
@@ -1559,6 +1685,7 @@ export function renderWorkbenchHtml(baseUrl: string): string {
               '<strong>' + escapeHtml(r.kind) + msgCount + '</strong>' +
               '<span class="mono muted">' + escapeHtml(r.id) + '</span>' +
             '</div>' +
+            msgsHtml +
             preview +
             '<div class="row" style="margin-top:10px;">' +
               '<button class="primary sm" data-approve-req="' + escapeHtml(r.id) + '">Approve</button>' +
@@ -1602,7 +1729,8 @@ export function renderWorkbenchHtml(baseUrl: string): string {
             const diffHtml = diffs.length > 0
               ? '<div><div class="sub-heading">Balance Diffs</div>' +
                   diffs.map((d) => {
-                    const neg = Number(d.deltaNanoton) < 0;
+                    let neg = false;
+                    try { neg = BigInt(d.deltaNanoton || 0) < 0n; } catch (_) {}
                     return '<div class="row-between" style="padding:3px 0;">' +
                       '<span class="mono">' + escapeHtml(shortAddr(d.friendlyAddress || d.account)) + '</span>' +
                       '<span class="num ' + (neg ? 'status-err' : 'status-ok') + '">' + escapeHtml(formatDeltaTon(d.deltaNanoton)) + '</span>' +
@@ -1611,17 +1739,30 @@ export function renderWorkbenchHtml(baseUrl: string): string {
                 '</div>'
               : '';
             const rows = txs.map((t, i) => {
-              const fees = t.totalFees ? (Number(t.totalFees) / 1e9).toFixed(5) + ' TON' : '0';
+              const fees = t.totalFees ? formatTon(t.totalFees, 5) + ' TON' : '0 TON';
+              const compCode = t.computeExitCode !== undefined && t.computeExitCode !== null ? String(t.computeExitCode) : '0';
+              const compLabel = t.computeExitCodeLabel || t.exitCodeLabel || (t.success ? 'ok' : 'error');
               const exitLabel = t.success
                 ? 'OK'
-                : ('EXIT ' + (t.computeExitCode ?? '?') + (t.exitCodeLabel ? ' (' + t.exitCodeLabel + ')' : ''));
+                : ('EXIT ' + compCode + (compLabel ? ' (' + compLabel + ')' : ''));
+              const opText = t.opcodeLabel
+                ? (t.inMsgOpcode && !String(t.opcodeLabel).includes(t.inMsgOpcode) ? t.opcodeLabel + ' (' + t.inMsgOpcode + ')' : t.opcodeLabel)
+                : (t.inMsgOpcode || '');
+              const gasUsed = t.gasUsed !== undefined && t.gasUsed !== null ? String(t.gasUsed) : '0';
+              const actCode = t.actionResultCode !== undefined && t.actionResultCode !== null ? String(t.actionResultCode) : '0';
+              const actLabel = t.actionResultCodeLabel ? ' (' + t.actionResultCodeLabel + ')' : '';
+              const storFee = formatTon(t.storageFee || '0', 6);
+              const detailLine = 'compute: ' + compCode + ' (' + compLabel + ', ' + gasUsed + ' gas) \u00b7 action: ' + actCode + actLabel + ' \u00b7 storage: ' + storFee + ' TON';
               return '<div style="padding:5px 0; border-bottom:1px solid var(--border);">' +
                 '<div class="row-between">' +
-                  '<span class="mono">#' + i + ' ' + escapeHtml(shortAddr(t.account || '')) + '</span>' +
+                  '<span class="mono">#' + i + ' ' + escapeHtml(shortAddr(t.account || '')) +
+                    (opText ? ' <span class="muted">[' + escapeHtml(opText) + ']</span>' : '') +
+                  '</span>' +
                   '<span class="' + (t.success ? 'status-ok' : 'status-err') + '">' +
-                    escapeHtml(exitLabel) + ' | fee ' + fees +
+                    escapeHtml(exitLabel) + ' | fee ' + escapeHtml(fees) +
                   '</span>' +
                 '</div>' +
+                '<div class="muted mono" style="font-size:11.5px; margin-top:2px;">' + escapeHtml(detailLine) + '</div>' +
               '</div>';
             }).join('');
             detailHtml = '<div class="trace-detail">' +

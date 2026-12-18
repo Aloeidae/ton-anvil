@@ -70,6 +70,11 @@ export interface IndexedTransaction {
   storageFee: bigint;
   computeFee: bigint;
   actionFee: bigint;
+  inMsgOpcode?: string;
+  opcodeLabel?: string;
+  gasUsed?: bigint;
+  gasFees?: bigint;
+  totalFwdFees?: bigint;
   computeExitCode: number;
   actionResultCode: number;
   success: boolean;
@@ -281,6 +286,7 @@ export interface TonAnvilOptions {
   autoApprove?: boolean;
   blockTimeMs?: number;
   loadSnapshotPath?: string;
+  saveOnExit?: string;
   dappUrl?: string;
   printEnv?: boolean;
   quiet?: boolean;

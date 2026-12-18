@@ -4,6 +4,9 @@ export function formatTvmHex(v: bigint): string {
 
 export function parseTvmInt(raw: string): bigint {
   const s = raw.trim();
+  if (!s) {
+    throw new Error('Invalid TVM integer: empty string');
+  }
   if (s.startsWith('-0x') || s.startsWith('-0X')) {
     return -BigInt(`0x${s.slice(3)}`);
   }

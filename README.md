@@ -44,7 +44,7 @@ npm test
 npm start -- --auto-approve
 ```
 
-Open `http://127.0.0.1:8081/` for the Workbench UI (light/dark theme, seeded V4R2/V5R1 wallets, dynamic wallet creation, live SSE updates, Contract Inspector with decoded TEP-62/TEP-74/wallet getters, custom contract labels, trace viewer with decoded exit codes and balance diffs, latency simulation, time travel, and snapshot export/import).
+Open `http://127.0.0.1:8081/` for the Workbench UI (light/dark theme, seeded V4R2/V5R1 wallets, dynamic wallet creation, live SSE updates, Contract Inspector with decoded TEP-62/TEP-74/wallet getters, custom contract labels, Trace & Gas Debugger with opcodes, gas used, storage/forward fees, decoded exit codes, and balance diffs, in-UI Telegram Mini App `initData` generator, latency simulation, time travel, and snapshot export/import).
 
 Point your existing SDKs straight at `ton-anvil`:
 
@@ -66,8 +66,8 @@ const tonApi = new TonApiClient({ baseUrl: 'http://127.0.0.1:8081' });
 | `GET /v2/sse/accounts/transactions` | TonAPI v2 live transaction SSE stream |
 | `GET /v2/sse/accounts/traces` | TonAPI v2 live trace SSE stream |
 | `POST /api/v2/jsonRPC` | Toncenter v2 JSON-RPC (`@ton/ton` `TonClient` drop-in) |
-| `GET/POST /api/v3/*` | Toncenter v3 REST (`accountStates`, `walletStates`, `transactions`, `traces`, `jetton/*`, `nft/*`, `runGetMethod`) |
-| `GET /bridge/events` | Local TonConnect v2 SSE bridge (NaCl `crypto_box`) |
+| `GET/POST /api/v3/*` | Toncenter v3 REST (`accountStates`, `walletStates`, `transactions`, `traces`, `jetton/*`, `nft/collections`, `nft/items`, `message`, `runGetMethod`) |
+| `GET /bridge/events` | Local TonConnect v2 SSE bridge (NaCl `crypto_box`, `sendTransaction`, spec-compliant `signData`) |
 | `POST /bridge/message` | Local TonConnect v2 encrypted RPC endpoint |
 | `POST /tonconnect/connect` | Connect virtual wallet to a `tc://` universal link (with real `ton_proof`) |
 | `GET /tonconnect-manifest.json` | CORS-enabled local manifest proxy (resolves `url` from `?origin=`, `--dapp-url`, or `Origin` header) |
@@ -96,6 +96,7 @@ const tonApi = new TonApiClient({ baseUrl: 'http://127.0.0.1:8081' });
 | `--auto-approve` | `false` | Auto-approve incoming TonConnect `sendTransaction` and `signData` requests |
 | `--block-time <ms>` | `0` | Simulate mainnet confirmation delay in milliseconds (0 to 15000) |
 | `--load <file>` | none | Restore chain state from an exported snapshot JSON file |
+| `--save-on-exit <file>` | none | Save chain state snapshot JSON atomically on graceful exit (SIGINT/SIGTERM) |
 | `--dapp-url <url>` | none | Default dApp origin for `/tonconnect-manifest.json` and `ton_proof` domain signing |
 | `--print-env` | `false` | Print ready-to-paste `TON_ENDPOINT`, `TON_V3_ENDPOINT`, `TON_ANVIL_URL`, `WALLET_0`, `WALLET_1` lines on startup |
 | `--quiet` | `false` | Suppress startup banner |
@@ -127,6 +128,8 @@ const tonConnectUI = new TonConnectUI({
 
 Start `ton-anvil --dapp-url http://localhost:3000 --print-env` so `ton_proof` signatures bind to `localhost:3000` and pass server-side `verifyTonProof` checks out of the box. Recent signed `ton_proof` payloads and domains appear live in the Workbench UI and `/_dev/anvil_stateSummary`.
 
+The virtual wallet also implements spec-compliant TonConnect v2 `signData` for `text`, `binary`, and `cell` payloads, producing real Ed25519 signatures verifiable against the wallet public key.
+
 ### Local mock IPFS pinning
 
 Pin JSON metadata or binary assets locally without an external pinning service (10 MB per file, 50 MB in-memory cap):
@@ -138,7 +141,7 @@ curl -X POST http://127.0.0.1:8081/ipfs/add \
 # -> {"cid":"bafkrei...","url":"http://127.0.0.1:8081/ipfs/bafkrei...","size":49,"contentType":"application/json","sha256":"..."}
 ```
 
-Multipart uploads (`multipart/form-data` with a `file` field) are also supported and served back at `GET /ipfs/:cid` with the original `Content-Type` and CORS headers.
+Multipart uploads (`multipart/form-data` with a `file` field) are also supported. All `GET /ipfs/:cid` responses include `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and CORS headers; active document MIME types (such as `text/html`, `image/svg+xml`, `application/xhtml+xml`, `text/javascript`, `application/javascript`, and `text/xml`) are downgraded to `Content-Type: application/octet-stream` with `Content-Disposition: attachment` to prevent stored XSS.
 
 ## Dev JSON-RPC
 

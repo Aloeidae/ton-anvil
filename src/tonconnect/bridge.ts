@@ -1,6 +1,6 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { Address, Cell } from '@ton/core';
+import { Address, beginCell, Cell } from '@ton/core';
 import { sign } from '@ton/crypto';
 import nacl from 'tweetnacl';
 import { buildSignedExternalTransfer, createTonProof } from '../engine/wallets.js';
@@ -97,6 +97,95 @@ interface PendingResolver {
   onReject: (reason?: string) => Promise<unknown>;
 }
 
+function crc32(input: string): number {
+  const bytes = Buffer.from(input, 'utf8');
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i];
+    for (let j = 0; j < 8; j++) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function isValidSignDataType(type: unknown): type is 'text' | 'binary' | 'cell' {
+  return type === 'text' || type === 'binary' || type === 'cell';
+}
+
+function computeSignDataDigest(params: {
+  wallet: SeededWallet;
+  dappDomain: string;
+  timestamp: number;
+  payload: Record<string, unknown>;
+}): Buffer {
+  const { wallet, dappDomain, timestamp, payload } = params;
+  const type = payload.type;
+  if (!isValidSignDataType(type)) {
+    throw new Error(`Invalid signData payload type: ${String(type)}`);
+  }
+
+  if (type === 'cell') {
+    if (typeof payload.schema !== 'string') {
+      throw new Error('signData cell payload requires string schema');
+    }
+    if (typeof payload.cell !== 'string') {
+      throw new Error('signData cell payload requires base64 cell');
+    }
+    const cell = Cell.fromBase64(payload.cell);
+    return beginCell()
+      .storeUint(0x75569022, 32)
+      .storeUint(crc32(payload.schema), 32)
+      .storeUint(BigInt(timestamp), 64)
+      .storeAddress(wallet.address)
+      .storeStringRefTail(dappDomain)
+      .storeRef(cell)
+      .endCell()
+      .hash();
+  }
+
+  let dataBytes: Buffer;
+  if (type === 'text') {
+    if (typeof payload.text !== 'string') {
+      throw new Error('signData text payload requires string text');
+    }
+    dataBytes = Buffer.from(payload.text, 'utf8');
+  } else {
+    if (typeof payload.bytes !== 'string') {
+      throw new Error('signData binary payload requires base64 bytes');
+    }
+    dataBytes = Buffer.from(payload.bytes, 'base64');
+  }
+
+  const wcBE = Buffer.alloc(4);
+  wcBE.writeInt32BE(wallet.address.workChain, 0);
+
+  const domainUtf8 = Buffer.from(dappDomain, 'utf8');
+  const domainLenBE = Buffer.alloc(4);
+  domainLenBE.writeUInt32BE(domainUtf8.length, 0);
+
+  const tsBE = Buffer.alloc(8);
+  tsBE.writeBigUInt64BE(BigInt(timestamp), 0);
+
+  const dataLenBE = Buffer.alloc(4);
+  dataLenBE.writeUInt32BE(dataBytes.length, 0);
+
+  const envelope = Buffer.concat([
+    Buffer.from([0xff, 0xff]),
+    Buffer.from('ton-connect/sign-data/', 'utf8'),
+    wcBE,
+    wallet.address.hash,
+    domainLenBE,
+    domainUtf8,
+    tsBE,
+    Buffer.from(type === 'text' ? 'txt' : 'bin', 'utf8'),
+    dataLenBE,
+    dataBytes,
+  ]);
+
+  return createHash('sha256').update(envelope).digest();
+}
+
 function parseStateInit(bocB64?: string): { code?: Cell; data?: Cell } | undefined {
   if (!bocB64) return undefined;
   const cell = Cell.fromBase64(bocB64);
@@ -170,6 +259,7 @@ export function generateTelegramInitData(params: {
 export class LocalTonConnectBridge {
   private readonly engine: ChainEngine;
   private sseClients = new Map<string, Set<ServerResponse>>();
+  private sseHeartbeats = new Set<ReturnType<typeof setInterval>>();
   private eventQueues = new Map<string, BridgeQueuedEvent[]>();
   private sessions = new Map<string, WalletSession>();
   private pending = new Map<string, PendingResolver>();
@@ -336,13 +426,43 @@ export class LocalTonConnectBridge {
       }
     }, 15_000);
     heartbeat.unref();
+    this.sseHeartbeats.add(heartbeat);
 
     req.on('close', () => {
       clearInterval(heartbeat);
+      this.sseHeartbeats.delete(heartbeat);
       for (const cid of clientIds) {
-        this.sseClients.get(cid)?.delete(res);
+        const set = this.sseClients.get(cid);
+        if (set) {
+          set.delete(res);
+          if (set.size === 0) {
+            this.sseClients.delete(cid);
+          }
+        }
       }
     });
+  }
+
+  close(): void {
+    for (const timer of this.sseHeartbeats) {
+      clearInterval(timer);
+    }
+    this.sseHeartbeats.clear();
+
+    for (const clients of this.sseClients.values()) {
+      for (const res of clients) {
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
+    }
+    this.sseClients.clear();
+
+    const pendingEntries = Array.from(this.pending.values());
+    this.pending.clear();
+    for (const entry of pendingEntries) {
+      void entry.onReject('Bridge closed').catch(() => {});
+    }
   }
 
   async handleBridgePost(query: URLSearchParams, rawBody: string): Promise<{ status: number; payload: unknown }> {
@@ -432,7 +552,14 @@ export class LocalTonConnectBridge {
         if (queryOrigin) {
           return new URL(queryOrigin).host;
         }
-        const isLocalManifest = parsed.pathname === '/tonconnect-manifest.json';
+        const hostNoPort = parsed.hostname.toLowerCase();
+        const isLocalHost =
+          hostNoPort === 'localhost' ||
+          hostNoPort === '127.0.0.1' ||
+          hostNoPort === '::1' ||
+          hostNoPort === '[::1]' ||
+          hostNoPort === '0.0.0.0';
+        const isLocalManifest = parsed.pathname === '/tonconnect-manifest.json' && isLocalHost;
         if (isLocalManifest) {
           if (this.defaultDappUrl) return new URL(this.defaultDappUrl).host;
           if (validOrigin) return new URL(validOrigin).host;
@@ -533,10 +660,15 @@ export class LocalTonConnectBridge {
       return { id: rpc.id, result: {} };
     }
     if (rpc.method === 'sendTransaction') {
-      const payload = JSON.parse(rpc.params[0] ?? '{}') as {
-        valid_until?: number;
-        messages?: TonConnectTxMessage[];
-      };
+      let payload: { valid_until?: number | string; messages?: TonConnectTxMessage[] };
+      try {
+        payload = JSON.parse(rpc.params?.[0] ?? '{}') as typeof payload;
+      } catch {
+        return {
+          id: rpc.id,
+          error: { code: 400, message: 'Invalid JSON in sendTransaction params' },
+        };
+      }
       return this.processSendTransaction({
         rpcId: rpc.id,
         dappClientId: 'injected',
@@ -548,7 +680,15 @@ export class LocalTonConnectBridge {
       });
     }
     if (rpc.method === 'signData') {
-      const payload = JSON.parse(rpc.params[0] ?? '{}') as Record<string, unknown>;
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(rpc.params?.[0] ?? '{}') as Record<string, unknown>;
+      } catch {
+        return {
+          id: rpc.id,
+          error: { code: 400, message: 'Invalid JSON in signData params' },
+        };
+      }
       return this.processSignData({
         rpcId: rpc.id,
         dappClientId: 'injected',
@@ -593,10 +733,16 @@ export class LocalTonConnectBridge {
     }
 
     if (rpc.method === 'sendTransaction') {
-      const payload = JSON.parse(rpc.params[0] ?? '{}') as {
-        valid_until?: number;
-        messages?: TonConnectTxMessage[];
-      };
+      let payload: { valid_until?: number | string; messages?: TonConnectTxMessage[] };
+      try {
+        payload = JSON.parse(rpc.params?.[0] ?? '{}') as typeof payload;
+      } catch {
+        await sendResponse({
+          id: rpc.id,
+          error: { code: 400, message: 'Invalid JSON in sendTransaction params' },
+        });
+        return;
+      }
       void this.processSendTransaction({
         rpcId: rpc.id,
         dappClientId: session.dappClientId,
@@ -605,12 +751,26 @@ export class LocalTonConnectBridge {
         validUntil: payload.valid_until,
         messages: payload.messages ?? [],
         sendResponse,
+      }).catch((err) => {
+        void sendResponse({
+          id: rpc.id,
+          error: { code: 1, message: err instanceof Error ? err.message : String(err) },
+        }).catch(() => {});
       });
       return;
     }
 
     if (rpc.method === 'signData') {
-      const payload = JSON.parse(rpc.params[0] ?? '{}') as Record<string, unknown>;
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(rpc.params?.[0] ?? '{}') as Record<string, unknown>;
+      } catch {
+        await sendResponse({
+          id: rpc.id,
+          error: { code: 400, message: 'Invalid JSON in signData params' },
+        });
+        return;
+      }
       void this.processSignData({
         rpcId: rpc.id,
         dappClientId: session.dappClientId,
@@ -619,6 +779,11 @@ export class LocalTonConnectBridge {
         payload,
         dappDomain: session.dappDomain,
         sendResponse,
+      }).catch((err) => {
+        void sendResponse({
+          id: rpc.id,
+          error: { code: 1, message: err instanceof Error ? err.message : String(err) },
+        }).catch(() => {});
       });
       return;
     }
@@ -686,18 +851,43 @@ export class LocalTonConnectBridge {
     dappClientId: string;
     walletClientId: string;
     walletIndex: number;
-    validUntil?: number;
+    validUntil?: number | string;
     messages: TonConnectTxMessage[];
     sendResponse: (resp: unknown) => Promise<void>;
   }): Promise<unknown> {
-    if (
-      ctx.validUntil !== undefined &&
-      Number.isFinite(ctx.validUntil) &&
-      ctx.validUntil < this.engine.getNow()
-    ) {
+    let validUntil: number | undefined;
+    if (ctx.validUntil !== undefined && ctx.validUntil !== null) {
+      const coerced = Number(ctx.validUntil);
+      if (!Number.isFinite(coerced)) {
+        const resp = {
+          id: ctx.rpcId,
+          error: { code: 400, message: 'Invalid valid_until value' },
+        };
+        await ctx.sendResponse(resp);
+        return resp;
+      }
+      validUntil = coerced;
+    }
+
+    if (validUntil !== undefined && validUntil < this.engine.getNow()) {
       const resp = {
         id: ctx.rpcId,
         error: { code: 400, message: 'Transaction expired (valid_until is in the past)' },
+      };
+      await ctx.sendResponse(resp);
+      return resp;
+    }
+
+    const initialWallet = this.getActiveWallet(ctx.walletIndex);
+    const maxMsgs = maxMessagesForWallet(initialWallet);
+    if (!Array.isArray(ctx.messages) || ctx.messages.length < 1 || ctx.messages.length > maxMsgs) {
+      const count = Array.isArray(ctx.messages) ? ctx.messages.length : 0;
+      const resp = {
+        id: ctx.rpcId,
+        error: {
+          code: 400,
+          message: `Invalid messages count: expected 1..${maxMsgs}, got ${count}`,
+        },
       };
       await ctx.sendResponse(resp);
       return resp;
@@ -719,26 +909,51 @@ export class LocalTonConnectBridge {
     };
 
     const executeApprove = async (overrideIndex?: number) => {
-      const wIdx = overrideIndex ?? ctx.walletIndex;
-      const wallet = this.getActiveWallet(wIdx);
-      let seqno = 0;
-      const seqRes = await this.engine.runGetMethod(wallet.address, 'seqno');
-      if (seqRes.success && seqRes.stack[0]?.type === 'int') {
-        seqno = Number(seqRes.stack[0].value);
+      try {
+        const now = this.engine.getNow();
+        if (validUntil !== undefined && validUntil < now) {
+          record.status = 'rejected';
+          const resp = {
+            id: ctx.rpcId,
+            error: { code: 400, message: 'Transaction expired (valid_until is in the past)' },
+          };
+          await ctx.sendResponse(resp);
+          return resp;
+        }
+        const wIdx = overrideIndex ?? ctx.walletIndex;
+        const wallet = this.getActiveWallet(wIdx);
+        const walletMax = maxMessagesForWallet(wallet);
+        if (ctx.messages.length > walletMax) {
+          throw new Error(`Wallet supports at most ${walletMax} messages, got ${ctx.messages.length}`);
+        }
+        let seqno = 0;
+        const seqRes = await this.engine.runGetMethod(wallet.address, 'seqno');
+        if (seqRes.success && seqRes.stack[0]?.type === 'int') {
+          seqno = Number(seqRes.stack[0].value);
+        }
+        const timeout = validUntil !== undefined ? Math.min(now + 300, validUntil) : now + 300;
+        const extCell = buildSignedExternalTransfer({
+          wallet,
+          globalId: this.engine.globalId,
+          seqno,
+          messages: this.convertMessages(ctx.messages),
+          timeout,
+        });
+        const bocBuf = extCell.toBoc();
+        await this.engine.sendExternalMessage(bocBuf);
+        record.status = 'approved';
+        const resp = { id: ctx.rpcId, result: bocBuf.toString('base64') };
+        await ctx.sendResponse(resp);
+        return resp;
+      } catch (err) {
+        record.status = 'rejected';
+        const resp = {
+          id: ctx.rpcId,
+          error: { code: 1, message: err instanceof Error ? err.message : String(err) },
+        };
+        await ctx.sendResponse(resp);
+        return resp;
       }
-      const extCell = buildSignedExternalTransfer({
-        wallet,
-        globalId: this.engine.globalId,
-        seqno,
-        messages: this.convertMessages(ctx.messages),
-        timeout: this.engine.getNow() + 300,
-      });
-      const bocBuf = extCell.toBoc();
-      await this.engine.sendExternalMessage(bocBuf);
-      record.status = 'approved';
-      const resp = { id: ctx.rpcId, result: bocBuf.toString('base64') };
-      await ctx.sendResponse(resp);
-      return resp;
     };
 
     const executeReject = async (reason?: string) => {
@@ -792,6 +1007,15 @@ export class LocalTonConnectBridge {
     dappDomain: string;
     sendResponse: (resp: unknown) => Promise<void>;
   }): Promise<unknown> {
+    if (!ctx.payload || !isValidSignDataType(ctx.payload.type)) {
+      const resp = {
+        id: ctx.rpcId,
+        error: { code: 400, message: 'Invalid signData payload type (expected text, binary, or cell)' },
+      };
+      await ctx.sendResponse(resp);
+      return resp;
+    }
+
     const reqId = `tc_req_${this.reqCounter++}`;
     const record: PendingTonConnectRequest = {
       id: reqId,
@@ -806,24 +1030,42 @@ export class LocalTonConnectBridge {
     };
 
     const executeApprove = async (overrideIndex?: number) => {
-      const wallet = this.getActiveWallet(overrideIndex ?? ctx.walletIndex);
-      const secretKey = Buffer.from(wallet.secretKeyHex, 'hex');
-      const rawBytes = Buffer.from(JSON.stringify(ctx.payload), 'utf8');
-      const signature = sign(rawBytes, secretKey);
-      secretKey.fill(0);
-      record.status = 'approved';
-      const resp = {
-        id: ctx.rpcId,
-        result: {
-          signature: signature.toString('base64'),
-          address: wallet.rawAddress,
-          timestamp: this.engine.getNow(),
-          domain: ctx.dappDomain,
+      let secretKey: Buffer | undefined;
+      try {
+        const wallet = this.getActiveWallet(overrideIndex ?? ctx.walletIndex);
+        const timestamp = this.engine.getNow();
+        const digest = computeSignDataDigest({
+          wallet,
+          dappDomain: ctx.dappDomain,
+          timestamp,
           payload: ctx.payload,
-        },
-      };
-      await ctx.sendResponse(resp);
-      return resp;
+        });
+        secretKey = Buffer.from(wallet.secretKeyHex, 'hex');
+        const signature = sign(digest, secretKey);
+        record.status = 'approved';
+        const resp = {
+          id: ctx.rpcId,
+          result: {
+            signature: signature.toString('base64'),
+            address: wallet.rawAddress,
+            timestamp,
+            domain: ctx.dappDomain,
+            payload: ctx.payload,
+          },
+        };
+        await ctx.sendResponse(resp);
+        return resp;
+      } catch (err) {
+        record.status = 'rejected';
+        const resp = {
+          id: ctx.rpcId,
+          error: { code: 1, message: err instanceof Error ? err.message : String(err) },
+        };
+        await ctx.sendResponse(resp);
+        return resp;
+      } finally {
+        secretKey?.fill(0);
+      }
     };
 
     const executeReject = async (reason?: string) => {
@@ -965,7 +1207,10 @@ export class LocalTonConnectBridge {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(message || {})
-      }).then(function(r) { return r.json(); }).then(function(ev) {
+      }).then(function(r) {
+        if (!r.ok) throw new Error('Bridge HTTP ' + r.status);
+        return r.json();
+      }).then(function(ev) {
         lastEvent = ev;
         return ev;
       });
@@ -982,7 +1227,10 @@ export class LocalTonConnectBridge {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(message)
-      }).then(function(r) { return r.json(); });
+      }).then(function(r) {
+        if (!r.ok) throw new Error('Bridge HTTP ' + r.status);
+        return r.json();
+      });
     },
     listen: function(callback) {
       listeners.push(callback);
